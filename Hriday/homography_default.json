@@ -1,0 +1,42 @@
+{
+  "description": "Default IPM ground-plane homography presets for Raspberry Pi Camera Module 3 (IMX708) on the Adeept Pico car (lens_height_cm=12.0, tilt_deg=0.0). Source points are normalized [u, v] in full-frame coordinates (0..1); destination points are [X_cm, Z_cm] on the floor (+X=right, +Z=forward from bumper). Replace src_norm/dst_cm with 4 measured floor tape marks to calibrate for a different camera mount.",
+  "grid": {
+    "rows": 40,
+    "cols": 32,
+    "cell_cm": 5.0
+  },
+  "default": {
+    "lens_height_cm": 12.0,
+    "tilt_deg": 0.0,
+    "frame_size_ref": [320, 240],
+    "src_norm": [
+      [0.05, 0.98],
+      [0.95, 0.98],
+      [0.95, 0.635],
+      [0.05, 0.635]
+    ],
+    "dst_cm": [
+      [-14.7, 50.2],
+      [14.7, 50.2],
+      [52.1, 178.4],
+      [-52.1, 178.4]
+    ]
+  },
+  "region": {
+    "lens_height_cm": 12.0,
+    "tilt_deg": 0.0,
+    "frame_size_ref": [320, 120],
+    "src_norm": [
+      [0.05, 0.98],
+      [0.95, 0.98],
+      [0.95, 0.20],
+      [0.05, 0.20]
+    ],
+    "dst_cm": [
+      [-18.9, 43.1],
+      [18.9, 43.1],
+      [82.9, 189.2],
+      [-82.9, 189.2]
+    ]
+  }
+}
