@@ -1,0 +1,29 @@
+Optional patch for the Pico main.py (pico_main_drive.py): a sonar emergency stop that runs ON
+THE PICO, so the car stops for a close obstacle even if the Pi's program hangs or lags.
+Works for manual driving (car_drive.py) too.
+
+1) Near the top, next to CRASH_CM = 10.0, add:
+
+GUARD_CM = 15          # forward drive refused if the sonar sees something closer (0 = off)
+
+2) In the main `while True:` loop, REPLACE
+
+            if cmd == 'drive':
+                drive(req.get('v', 0), req.get('steer', 0))
+                continue
+
+   with
+
+            if cmd == 'drive':
+                v = int(req.get('v', 0))
+                if GUARD_CM and v > 0:
+                    d = ping_cm()
+                    if d is not None and d < GUARD_CM:
+                        drive(0, req.get('steer', 0))
+                        send({'front': d, 'guard': True})
+                        continue
+                drive(v, req.get('steer', 0))
+                continue
+
+Limits: the HC-SR04 misses soft, thin or angled objects and reads nothing under 2 cm, and there
+is no rear sensor, so reversing is blind.
