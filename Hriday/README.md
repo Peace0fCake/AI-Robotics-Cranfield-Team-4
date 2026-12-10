@@ -27,8 +27,14 @@ All modes share the same sonar safety layer.
 
 You need: the car with the Pico flashed (see [Setup > Pico](#pico)), the Pi 5 on the car, a laptop,
 and the trained floor/obstacle model folder `seg_final/` (`model.onnx` + `meta.json`). **Model
-files are not in git** (the repo's `.gitignore` keeps weights out): get `seg_final/` from the team
-drive, or train your own (see [Floor / obstacle network](#floor--obstacle-network-on-the-raw-view-test-in-manual-dry-runs)).
+files are not in git** (the repo's `.gitignore` keeps weights out); download them from the
+[`hriday-seg-final` release](https://github.com/Peace0fCake/AI-Robotics-Cranfield-Team-4/releases/tag/hriday-seg-final), or train your own (see
+[Floor / obstacle network](#floor--obstacle-network-on-the-raw-view-test-in-manual-dry-runs)):
+```bash
+cd Hriday && mkdir -p models
+curl -L -o seg_final.zip https://github.com/Peace0fCake/AI-Robotics-Cranfield-Team-4/releases/download/hriday-seg-final/seg_final.zip
+unzip seg_final.zip -d models/          # -> models/seg_final/model.onnx, meta.json, model.pt
+```
 Below, `adeept6.local` is our Pi's name and `adeept` its user; change them to yours.
 
 **1. Connect the laptop to the Pi's Wi-Fi hotspot**, then copy the code and the model to the Pi:
@@ -37,7 +43,7 @@ cd Hriday
 scp collect_bridge.py avoid_bridge.py path_planner.py footprint.py dijkstra_planner.py \
     homography_default.json adeept@adeept6.local:~/
 ssh adeept@adeept6.local 'mkdir -p ~/models'
-scp -r path/to/seg_final adeept@adeept6.local:~/models/
+scp -r models/seg_final adeept@adeept6.local:~/models/
 ```
 If `adeept6.local` isn't found, use the Pi's hotspot address (ours is `10.42.0.1`).
 
@@ -429,8 +435,9 @@ On all 471 held-out frames: obstacle IoU 97%, floor IoU 66%, pixel accuracy 97%.
 Dijkstra planner it finds the gap between cards in open arena views and reports BLOCKED in front of
 a box face. Planning takes 9–30 ms per frame on a laptop CPU (not yet measured on the Pi).
 
-The trained weights aren't in this repo, because the team's `.gitignore`
-excludes model files; ask for them or train your own with the steps above. Lessons learnt:
+The trained weights aren't in git, because the team's `.gitignore` excludes model files.
+`seg_final` is attached to the [`hriday-seg-final` release](https://github.com/Peace0fCake/AI-Robotics-Cranfield-Team-4/releases/tag/hriday-seg-final); the steering CNNs
+are not uploaded (ask for them or train your own with the steps above). Lessons learnt:
 - **Usable data matters more than recording time.** Early sessions were 88% stopped or sweep
   frames, which all get discarded.
 - **Inconsistent steering labels** (the same scene, different choices) limit steering accuracy more
