@@ -633,6 +633,41 @@ def test_controller_exit_commit_and_turn_boost():
     assert i_stop["state"] == "CHECK"
 
 
+def test_controller_corner_block_and_no_early_exit_commit():
+    """Verify 0-deg sonar shooting past a close corner obstacle never delays a d=0 block,
+    far black_line (> 48 cm) never arms exit_crossing, and _launch skips straight when steering."""
+    try:
+        import avoid_bridge as ab
+    except ImportError:
+        return
+    from types import SimpleNamespace
+
+    a = ab.default_args(planner="dijkstra", start_straight_s=0.5)
+    # 1) _launch skips straight launch when planner is already steering around a start obstacle
+    turn_p = SimpleNamespace(blocked=False, max_depth_cm=90.0, goal_type="frontier", latency_ms=2.0,
+                             steer_deg=20.0, escape_side=1, path_clearance_cm=20.0, extra={"planner": "v5+Dijkstra"})
+    v_turn = {"free": np.full(32, 0.8), "patch_ok": True, "patch_dev": 0.0, "plan": turn_p, "side_bg": (0.7, 0.4)}
+    c_l = ab.Controller(a, can_look=True)
+    _, s_l, _, _ = c_l.step(v_turn, (70.0, 0), 1.0)
+    assert c_l.start_done and s_l > 0
+
+    # 2) Far black_line (d=60 cm) does NOT arm exit_crossing, and d=0 block with 0-deg sonar=65 cm escapes in 2 frames
+    a2 = ab.default_args(planner="dijkstra", start_straight_s=0.0)
+    far_ex = SimpleNamespace(blocked=False, max_depth_cm=60.0, goal_type="black_line", latency_ms=2.0,
+                             steer_deg=0.0, escape_side=1, path_clearance_cm=25.0, extra={"planner": "v5+Dijkstra"})
+    blk0 = SimpleNamespace(blocked=True, max_depth_cm=0.0, goal_type="blocked", latency_ms=2.0,
+                           steer_deg=0.0, escape_side=1, path_clearance_cm=0.0, extra={"planner": "v5+Dijkstra"})
+    v_far = {"free": np.full(32, 0.8), "patch_ok": True, "patch_dev": 0.0, "plan": far_ex, "side_bg": (0.6, 0.6)}
+    v_c0 = {"free": np.full(32, 0.6), "patch_ok": True, "patch_dev": 0.0, "plan": blk0, "side_bg": (0.5, 0.5)}
+    c2 = ab.Controller(a2, can_look=True)
+    c2.step(v_far, (65.0, 0), 10.0)
+    assert c2.exit_commit_until == 0.0
+    v1, _, _, i1 = c2.step(v_c0, (65.0, 0), 10.1)
+    assert v1 == 0 and i1["state"] == "DRIVE"
+    _, _, _, i2 = c2.step(v_c0, (65.0, 0), 10.2)
+    assert i2["state"] == "CHECK"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

@@ -255,7 +255,8 @@ class Controller:
             self.start_t = now
         if near is None and not self.start_logged and now - self.start_t < 0.5:
             return "wait"
-        if (near is not None and near < max(65.0, a.clear_cm, a.stop_cm + 15.0)) or plan.blocked or plan.max_depth_cm < 75.0:
+        if ((near is not None and near < max(65.0, a.clear_cm, a.stop_cm + 15.0))
+                or plan.blocked or plan.max_depth_cm < 75.0 or abs(plan.steer_deg) >= 10.0):
             self.start_done = True
             return None
         if not self.start_logged:
@@ -340,7 +341,8 @@ class Controller:
         if self.state != "DRIVE":
             self.exit_commit_until = 0.0
         elif (plan is not None and getattr(plan, "goal_type", "") == "black_line"
-              and not plan.blocked and plan.max_depth_cm <= 70.0
+              and not plan.blocked and plan.max_depth_cm <= 48.0
+              and abs(plan.steer_deg) <= 20.0 and vis.get("patch_ok", True)
               and (near is None or near >= a.stop_cm + 13.0)):
             self.exit_commit_until = now + 1.5
         exit_crossing = (self.state == "DRIVE" and now < self.exit_commit_until
@@ -408,16 +410,15 @@ class Controller:
             if centre > a.slow_free:
                 why += ", camera thought it was free"
         elif plan is not None:
-            # Brief grace when the grid is momentarily pinched while live floor/sonar still show open space
-            # Never treat a near-zero depth block (<= 15 cm) as open unless straight sonar confirms clear
+            # Never let narrow 0-deg sonar delay a near-zero depth block (<= 15 cm) from an off-center corner
             patch_clear = vis["patch_ok"] or vis["patch_dev"] < 1.5
             pinched_cand = (plan.blocked
                             and patch_clear
-                            and (sonar_clear or plan.max_depth_cm > 15.0)
+                            and plan.max_depth_cm > 15.0
                             and ((sonar_clear and (side_bg >= 0.25 or centre >= 0.35))
                                  or (near is None and side_bg >= 0.35 and centre >= 0.35)))
             self.pinched_frames = (self.pinched_frames + 1) if pinched_cand else 0
-            pinched_but_open = (pinched_cand and self.pinched_frames <= 12) or exit_crossing
+            pinched_but_open = (pinched_cand and self.pinched_frames <= 8) or exit_crossing
             self.plan_block = (self.plan_block + 1) if (plan.blocked and not pinched_but_open) else 0
             close_need = getattr(a, "planner_close_block_frames", 2)
             need_frames = close_need if plan.max_depth_cm <= 25.0 else getattr(a, "planner_block_frames", 6)

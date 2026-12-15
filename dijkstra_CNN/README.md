@@ -112,7 +112,7 @@ pkill -INT -f '[a]void_bridge.py'; pkill -INT -f '[c]ollect_bridge.py'; sleep 0.
 
 ## 5. Unit Tests
 
-All **34 unit tests** run without hardware:
+All **35 unit tests** run without hardware:
 
 ```bash
 # [Laptop] (skips Linux-only controller tests on Windows)
@@ -120,7 +120,7 @@ python test_dijkstra_planner.py
 ```
 
 ```bash
-# [Pi SSH] (runs all 34/34 planner + controller tests)
+# [Pi SSH] (runs all 35/35 planner + controller tests)
 cd /tmp/dijkstra_cnn_run && ~/venv-robot/bin/python test_dijkstra_planner.py
 ```
 
@@ -135,6 +135,6 @@ cd /tmp/dijkstra_cnn_run && ~/venv-robot/bin/python test_dijkstra_planner.py
 | `path_planner.py` | `V5Encoder` ONNX wrapper, `v5_present_mask`, `v5_narrow_gap_mask`, `v5_head_to_grid`, and `:8080` radar overlay renderer |
 | `footprint.py` | Measured physical robot geometry (`26 × 18 cm`, `14.5 cm` camera height, `64.2° × 38.9°` FOV, `-2.8°` pitch) & corridor projection |
 | `collect_bridge.py` | Pi 5 camera (`picamera2`) + USB serial bridge to the Pico |
-| `test_dijkstra_planner.py` | Self-contained 34-test planner + controller verification suite |
+| `test_dijkstra_planner.py` | Self-contained 35-test planner + controller verification suite |
 | `models/v5/` | Local backup copy of `robot_lab_v5` ONNX encoder (`encoder_heads.onnx`, `encoder_meta.json`, unmodified) |
 | `models/seg_final/` | Legacy segmentation model retained for reference |
