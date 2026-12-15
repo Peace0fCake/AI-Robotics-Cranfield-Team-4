@@ -35,12 +35,21 @@ def load_index(root, label_shift, block_cm):
     df = pd.read_csv(os.path.join(root, "dataset_index.csv"))
     # People react ~0.2 s after they see something: pair each image with the command given
     # `label_shift` frames LATER in the same recording segment (if that frame exists).
+    # Self-learning sessions (avoid_bridge.py --record) are labelled with the car's own command for that
+    # very frame, so they are not shifted.
+    auto = set()
+    for sess in df.session.unique():
+        mf = os.path.join(root, sess, "meta.json")
+        if os.path.exists(mf) and str(json.load(open(mf)).get("source", "")).startswith("autonomous"):
+            auto.add(sess)
     if label_shift:
         later = df[["session", "segment", "frame_id", "steer_cmd_deg", "speed_pct"]].copy()
         later["frame_id"] -= label_shift
         df = df.merge(later, on=["session", "segment", "frame_id"], how="left", suffixes=("", "_later"))
+        human = ~df.session.isin(auto)
         for c in ("steer_cmd_deg", "speed_pct"):
-            df[c] = df[c + "_later"].fillna(df[c])
+            df.loc[human, c] = df.loc[human, c + "_later"].fillna(df.loc[human, c])
+    df["autonomous"] = df.session.isin(auto)
     df["steer_cls"] = np.sign(df.steer_cmd_deg).astype(int) + 1           # 0 right, 1 straight, 2 left
     ahead = df.sonar_servo_deg.fillna(0).abs() <= 30
     df["blocked"] = ((df.speed_pct < 0) | (ahead & (df.sonar_cm < block_cm))).astype(np.float32)
@@ -220,6 +229,22 @@ def evaluate(model, x, y_cls, y_blk, fwd, cls_w, bs=256):
             "confusion": conf.tolist()}, out
 
 
+def fit_temperature(logits, y, grid=np.arange(0.5, 8.01, 0.05)):
+    """Temperature scaling (Guo et al., 2017): one number T that divides the steering logits so the
+    softmax confidence matches how often the network is actually right. Fitted on the validation
+    frames by minimum negative log-likelihood; it changes confidence, never the predicted class."""
+    if len(y) == 0:
+        return 1.0
+    best_t, best_nll = 1.0, float("inf")
+    for t in grid:
+        z = logits / t
+        z = z - z.max(1, keepdims=True)
+        nll = float(-(z[np.arange(len(y)), y] - np.log(np.exp(z).sum(1))).mean())
+        if nll < best_nll:
+            best_t, best_nll = float(t), nll
+    return best_t
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -231,6 +256,13 @@ def main():
     ap.add_argument("--arch", choices=["mnv2", "pilot"], default="mnv2",
                     help="mnv2 = ImageNet-pretrained MobileNetV2 feature extractor, pilot = old small CNN")
     ap.add_argument("--no-pretrained", action="store_true", help="mnv2 without the ImageNet weights")
+    ap.add_argument("--init-from-seg", default=None, metavar="SEG_MODEL_DIR",
+                    help="start the mnv2 feature extractor from a trained floor/obstacle network "
+                         "(e.g. models/seg_final) instead of ImageNet: its features already separate "
+                         "floor from obstacles in this arena, so the steering head needs less data")
+    ap.add_argument("--init-from", default=None, metavar="BC_MODEL_DIR",
+                   help="start from a trained steering model (its model.pt), e.g. models/bc_r2: the self-learning "
+                        "update fine-tunes the current policy on its own reward-weighted runs")
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=2e-3)
@@ -239,6 +271,10 @@ def main():
     ap.add_argument("--label-shift", type=int, default=2, help="frames of human reaction delay")
     ap.add_argument("--block-cm", type=float, default=25)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--reward", action="store_true",
+                    help="reward-weighted behaviour cloning: weight each training frame's steering loss by "
+                         "<session>/reward.csv (reward_scoring.py: run result, X/V marks, near-misses, "
+                         "avoidance, dithering, stalls). Val/test frames with weight 0 are left out of scoring")
     a = ap.parse_args()
     root = os.path.expanduser(a.root)
     out_dir = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)), "models",
@@ -249,6 +285,24 @@ def main():
     torch.set_num_threads(max(1, os.cpu_count() or 1))
 
     df = load_index(root, a.label_shift, a.block_cm)
+    df["reward_w"] = 1.0
+    if a.reward:
+        parts = []
+        for sess in df.session.unique():
+            f = os.path.join(root, sess, "reward.csv")
+            if os.path.exists(f):
+                r = pd.read_csv(f, usecols=["frame_id", "weight"])
+                r.insert(0, "session", sess)
+                parts.append(r)
+        if not parts:
+            raise SystemExit("--reward: no reward.csv found - run reward_scoring.py --root %s first" % a.root)
+        rw = pd.concat(parts).rename(columns={"weight": "reward_w"})
+        df = df.drop(columns="reward_w").merge(rw, on=["session", "frame_id"], how="left")
+        df["reward_w"] = df.reward_w.fillna(1.0)
+        f = df.forward > 0
+        print("reward weights (forward frames): %d sessions scored, %d dropped (weight 0), %d up, %d down, mean %.2f"
+              % (len(parts), (f & (df.reward_w == 0)).sum(), (f & (df.reward_w > 1)).sum(),
+                 (f & (df.reward_w > 0) & (df.reward_w < 1)).sum(), df.reward_w[f].mean()))
     # which camera view did the data come from? (sessions recorded with --region store it)
     views = {}
     for sess in df.session.unique():
@@ -270,8 +324,13 @@ def main():
         d = df[df.split == split].reset_index(drop=True)
         t = time.time()
         x = load_images(root, d.color_path, a.width, a.height)
-        data[split] = (d, x, d.steer_cls.to_numpy(np.int64), d.blocked.to_numpy(np.float32),
-                       d.forward.to_numpy(np.float32))
+        fw = d.forward.to_numpy(np.float32)
+        if a.reward:
+            rw = d.reward_w.to_numpy(np.float32)
+            # train: the steering loss is weighted by the reward; val/test: plain scoring, but frames
+            # the driver marked as mistakes (or near-misses) are not used as "right answers"
+            fw = fw * rw if split == "train" else fw * (rw > 0)
+        data[split] = (d, x, d.steer_cls.to_numpy(np.int64), d.blocked.to_numpy(np.float32), fw)
         print("%-5s %5d frames  (loaded in %.1fs)  steer R/S/L %s  blocked %.0f%%"
               % (split, len(d), time.time() - t,
                  np.bincount(d.steer_cls[d.forward > 0], minlength=3).tolist(), 100 * d.blocked.mean()))
@@ -289,7 +348,20 @@ def main():
     BLK_POS_W = torch.tensor(float(np.clip((1 - pos) / max(pos, 1e-3), 1.0, 8.0)))
 
     model = Net(a.width, a.height, a.arch)
-    pretrained = a.arch == "mnv2" and not a.no_pretrained and load_imagenet(model.features)
+    if a.init_from:
+        model.load_state_dict(torch.load(os.path.join(os.path.expanduser(a.init_from), "model.pt"), map_location="cpu"))
+        print("whole model initialised from %s" % a.init_from)
+        pretrained = True
+    elif a.init_from_seg:
+        if a.arch != "mnv2":
+            raise SystemExit("--init-from-seg needs --arch mnv2 (same feature extractor as the seg network)")
+        sd = torch.load(os.path.join(os.path.expanduser(a.init_from_seg), "model.pt"), map_location="cpu")
+        take = {k[len("features."):]: v for k, v in sd.items() if k.startswith("features.")}
+        model.features.load_state_dict(take)                       # strict: the trunks must match
+        print("feature extractor initialised from %s (%d tensors)" % (a.init_from_seg, len(take)))
+        pretrained = True
+    else:
+        pretrained = a.arch == "mnv2" and not a.no_pretrained and load_imagenet(model.features)
     trunk = [p for p in model.features.parameters() if p.requires_grad]
     rest = [p for n_, p in model.named_parameters() if p.requires_grad and not n_.startswith("features.")]
     lrs = [a.lr * (a.backbone_lr if pretrained else 1.0), a.lr]
@@ -322,6 +394,13 @@ def main():
                                          100 * m["blocked_balanced"], score, time.time() - t, flag))
 
     model.load_state_dict(torch.load(os.path.join(out_dir, "model.pt")))
+    # confidence correction on the validation forward frames (hybrid.py divides the logits by it)
+    temperature = 1.0
+    if len(data["val"][0]):
+        _, vout = evaluate(model, *data["val"][1:], cls_w)
+        vm = data["val"][4] > 0
+        temperature = fit_temperature(vout[:, :3].numpy()[vm], data["val"][2][vm].astype(int))
+        print("confidence temperature (fitted on validation): %.2f" % temperature)
     test = data["test"]
     if len(test[0]):
         mt, out = evaluate(model, *test[1:], cls_w)
@@ -343,11 +422,12 @@ def main():
     meta = {"input": {"width": a.width, "height": a.height, "channels": "BGR", "scale": "1/255",
                       "source_crop": ("none: whole sensor view scaled down (--raw-view)" if raw
                                       else "bottom half of 320x240 (collect_bridge default) or --region")},
-            "arch": a.arch, "pretrained": bool(pretrained),
+            "arch": a.arch, "pretrained": bool(pretrained), "init_from": a.init_from or a.init_from_seg or ("imagenet" if pretrained else None),
             "view": "raw" if raw else ("region" if view not in (None, "MIXED") else "crop"),
             "outputs": ["logit_right", "logit_straight", "logit_left", "logit_blocked"],
             "region": None if raw else view,
             "label_shift": a.label_shift, "block_cm": a.block_cm, "best_epoch": best_ep,
+            "temperature": temperature, "reward_weighted": bool(a.reward),
             "root": root, "frames": {k: len(v[0]) for k, v in data.items()}, "test": mt,
             "created": time.strftime("%Y-%m-%d %H:%M:%S")}
     with open(os.path.join(out_dir, "meta.json"), "w") as f:

@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--gap", type=int, default=15, help="min frames between two picks in one session")
     ap.add_argument("--heldout", type=float, default=0.3, help="share of the queue from val/test chunks")
     ap.add_argument("--per-sheet", type=int, default=10)
+    ap.add_argument("--sessions", default="session_",
+                    help="only sessions whose folder name starts with this, e.g. session_20261114 (new recordings)")
     a = ap.parse_args()
     root = os.path.expanduser(a.root)
     model, meta = load(a.model)
@@ -80,7 +82,7 @@ def main():
     fp = Footprint()
 
     cands = []
-    for d in sorted(glob.glob(os.path.join(root, "session_*"))):
+    for d in sorted(glob.glob(os.path.join(root, a.sessions + "*"))):
         keep = _names(os.path.join(d, "seg_auto", "distinct.txt"))
         if keep is None:
             continue

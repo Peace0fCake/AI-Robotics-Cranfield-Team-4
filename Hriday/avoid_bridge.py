@@ -229,6 +229,8 @@ class Controller:
         self.cam_block = 0          # consecutive frames the network said "blocked"
         self.floor_block = 0        # consecutive frames floor detection said "blocked" (--veto)
         self.plan_block = 0         # consecutive frames A* planner said "blocked"
+        self.hybrid = None          # hybrid.HybridArbiter: behaviour cloning + Dijkstra (set in main)
+        self.decision = None        # its decision for the current frame
         self.ir_armed = False       # armed once car has been seen on white floor (IR=[0,0,0])
         self.ir_exit_streak = 0     # consecutive IR samples detecting the black exit tape
         self.check = None           # CHECK state: [(angle, [readings]), ...] and index
@@ -270,6 +272,8 @@ class Controller:
         self.bad_patch = self.bad_patch + 1 if not vis["patch_ok"] else 0
         plan = vis.get("plan")                                # PlanResult when --planner astar
         nn = vis.get("nn")                                    # (p_right, p_straight, p_left, p_blocked)
+        # behaviour cloning + Dijkstra: BC picks the direction, the planner checks it (hybrid.py)
+        self.decision = self.hybrid.decide(nn, plan) if (self.hybrid and nn is not None and plan is not None) else None
 
         # Black tape under the car (3 downward IR sensors, 1 = black; on unless --no-ir-exit-stop):
         # keep driving straight for --ir-exit-run-s (1 s), then stop for good
@@ -337,6 +341,11 @@ class Controller:
             self.plan_block = self.plan_block + 1 if plan.blocked else 0
             if self.plan_block >= getattr(a, "planner_block_frames", 2):
                 why = "%s blocked (depth %.0fcm)" % (_pname(plan), plan.max_depth_cm)
+            elif self.decision is not None:
+                # BC's own "blocked" output stops the car only if the planner also sees little room
+                self.cam_block = self.cam_block + 1 if (p_b > a.block_p and plan.max_depth_cm < 60.0) else 0
+                if self.cam_block >= a.block_frames:
+                    why = "BC blocked %.0f%% and Dijkstra room only %.0fcm" % (100 * p_b, plan.max_depth_cm)
         elif nn is not None:
             # when the sonar sees open space ahead, the camera must be much surer, for several
             # frames in a row, before it may stop the car (it can still steer)
@@ -466,6 +475,20 @@ class Controller:
             v, steer, look = -a.min_speed, -int(round(self.side * a.reverse_steer)), 0
         elif self.state == "TURN":        # sonar looks where the nose is going
             v, steer, look = a.min_speed, self.side * STEER_LIMIT, self.side * a.look_max
+        elif self.decision is not None:
+            # behaviour cloning + Dijkstra (hybrid.py): blend = 0.6 x Dijkstra + 0.4 x BC when that
+            # heading is clear, else Dijkstra's own angle; gate = BC's angle when its way is clear
+            d = self.decision
+            target = d.steer
+            self.steer_f += a.steer_smooth * (target - self.steer_f)
+            steer = int(round(self.steer_f))
+            k = 1.0 - 0.35 * abs(steer) / float(STEER_LIMIT)
+            k = min(k, float(np.clip((plan.path_clearance_cm - 5.0) / 25.0, 0.2, 1.0)))
+            k = min(k, float(np.clip(1.0 - p_b / max(a.block_p, 1e-3), 0.3, 1.0)))   # BC unsure -> slower
+            if near is not None:
+                k = min(k, float(np.clip((near - a.stop_cm) / max(1, a.slow_cm - a.stop_cm), 0.0, 1.0)))
+            v = int(round(a.min_speed + (a.speed - a.min_speed) * k))
+            look = int(np.clip(round(steer * a.look_gain / 15.0) * 15, -a.look_max, a.look_max))
         elif plan is not None:
             # Receding-horizon A* + Pure Pursuit steering
             target = plan.steer_deg
@@ -516,12 +539,15 @@ class Controller:
         if not self.can_look:
             look = 0
         src = None
-        if plan is not None:
+        if self.decision is not None:
+            d = self.decision
+            src = "%s | %s" % (d.columns(), self.hybrid.summary())      # BC | Dijkstra | final columns
+        elif plan is not None:
             src = "%s %s %.1fms d=%.0fcm" % (_pname(plan), plan.goal_type, plan.latency_ms, plan.max_depth_cm)
         elif nn is not None:
             src = "net L%.2f S%.2f R%.2f blk%.2f" % (nn[2], nn[1], nn[0], nn[3])
         return v, steer, look, {"centre": centre, "left": left, "right": right,
-                                "state": self.state, "why": why,
+                                "state": self.state, "why": why, "hybrid": self.decision,
                                 "src": src, "nn": nn, "plan": plan, "ir": ir,
                                 "side_bg": (left_bg, right_bg)}
 
@@ -642,6 +668,11 @@ def draw(frame, vis, v, steer, info, sonar, fps):
         # 29x20 cm safety box and the Dijkstra path (instead of the LAB colour tint)
         img = vis["seg_view"]
         h, w = img.shape[:2]
+        if info.get("hybrid") is not None and vis.get("planner_ref") is not None:
+            # yellow = the planner's own best path; green = the path BC's choice rests on (accepted),
+            # orange = Dijkstra overrode BC
+            from hybrid import draw_decision
+            img = draw_decision(img.copy(), vis["planner_ref"], info["hybrid"])
     elif plan is not None:
         from path_planner import draw_plan_on_frame
         draw_plan_on_frame(img, plan, y0)
@@ -666,7 +697,10 @@ def draw(frame, vis, v, steer, info, sonar, fps):
     tip = (int(w / 2 + alen * np.cos(ang)), int(h - 10 * scale - alen * np.sin(ang)))
     cv2.arrowedLine(img, (w // 2, h - 10 * scale), tip, (255, 0, 255), 2 + scale, cv2.LINE_AA, tipLength=0.3)
     # Plain-English 3-line HUD banner
-    if plan is not None:
+    hyb = info.get("hybrid")
+    if hyb is not None:
+        line2 = hyb.columns()                 # BC <dir> | Dijkstra <dir> | final <dir> (who steered)
+    elif plan is not None:
         g_lbl = {"blocked": "Blocked", "frontier": "Frontier", "black_line": "Exit Line"}.get(
             plan.goal_type, plan.goal_type.title()
         )
@@ -765,7 +799,7 @@ def build_parser():
     g.add_argument("--lens", type=float, default=2.0,
                    help="fixed focus, dioptres (1/metres): 2.0 = sharp at 0.5 m; <0 = leave autofocus on")
     g = ap.add_argument_group("speed (motor %)")
-    g.add_argument("--speed", type=int, default=40, help="cruise speed when the way is clear")
+    g.add_argument("--speed", type=int, default=30, help="cruise speed when the way is clear (30%% motor power)")
     g.add_argument("--min-speed", type=int, default=28, help="slowest speed that still moves the car")
     g = ap.add_argument_group("vision")
     g.add_argument("--roi-top", type=float, default=0.55, help="ignore image above this fraction")
@@ -847,6 +881,22 @@ def build_parser():
                         "NETWORK (--seg-model) over the whole raw camera view, with the 29x20 cm safety box")
     g.add_argument("--seg-model", default=None,
                    help="floor/obstacle network model.onnx from train_seg.py (needed for --planner dijkstra)")
+    g.add_argument("--fusion", choices=("gate", "check", "blend"), default="gate",
+                   help="behaviour cloning + Dijkstra (--planner dijkstra --seg-model ... --model ...): "
+                        "check = BC decides; if Dijkstra finds BC's direction safe (reachable floor that way and BC's heading clear) BC steers, otherwise Dijkstra's own path takes over (fallback); blend = weighted steering, Dijkstra --dijkstra-weight : BC the rest, falling back to "
+                        "Dijkstra when the blended heading is not clear; gate = BC picks the direction and "
+                        "Dijkstra overrides only when no clear route exists that way (hybrid.py)")
+    g.add_argument("--match", choices=("safe", "direction"), default="safe",
+                   help="check: when BC's decision counts as matching Dijkstra. safe = Dijkstra finds BC's "
+                        "direction collision-free; direction = also the same right/straight/left as Dijkstra")
+    g.add_argument("--dijkstra-weight", type=float, default=0.75,
+                   help="blend: Dijkstra's share of the steering (0.75 = Dijkstra 75 : BC 25)")
+    g.add_argument("--free-space-frac", type=float, default=0.5,
+                   help="blend: Dijkstra steers alone when at least this share of the cone 1 m ahead "
+                        "(+/-30 deg) is seen free floor and the path reaches 60 cm (> 1 = off)")
+    g.add_argument("--hybrid-align-deg", type=float, default=15.0,
+                   help="gate: BC's own steering angle is used when reachable floor lies within this many "
+                        "degrees of its heading and the heading is clear; otherwise the planner's path")
     g.add_argument("--homography", default=None,
                    help="JSON calibration file for IPM bird's-eye grid (default: homography_default.json)")
     g.add_argument("--grid-rows", type=int, default=40, help="occupancy grid rows ahead (default 40 = 2.0 m at 5 cm/cell)")
@@ -989,6 +1039,24 @@ def main():
         log("Dijkstra planner ON: network %s (%dx%d raw view) -> %dx%d grid (%.0f cm/cell), safety box %.0fx%.0f cm, "
             "inflate %.0f cm" % (seg_path, seg_size[0], seg_size[1], dcfg.rows, dcfg.cols, dcfg.cell_cm,
                                  planner.fp.box_len, planner.fp.box_wid, dcfg.inflate_cm))
+        if net is not None:
+            if meta.get("view") != "raw":
+                sys.exit("--model with --planner dijkstra needs a behaviour-cloning model trained on --raw-view "
+                         "data (its meta.json has \"view\": \"raw\")")
+            from hybrid import HybridArbiter
+            brain.hybrid = HybridArbiter(planner, straight_bias=a.straight_bias, align_tol_deg=a.hybrid_align_deg,
+                                         mode=a.fusion, dijkstra_weight=a.dijkstra_weight,
+                                         free_space_frac=a.free_space_frac,
+                                         temperature=float(meta.get("temperature", 1.0)), match=a.match)
+            if a.fusion == "check":
+                log("BEHAVIOUR CLONING + DIJKSTRA, check: %s decides; it steers when Dijkstra finds its choice "
+                    "safe (match: %s), otherwise Dijkstra's own path is the fallback" % (a.model, a.match))
+            elif a.fusion == "blend":
+                log("BEHAVIOUR CLONING + DIJKSTRA, blend: steering = %.0f%% Dijkstra + %.0f%% BC (%s), "
+                    "Dijkstra alone on open floor or when the blend is not clear" % (100 * a.dijkstra_weight, 100 - 100 * a.dijkstra_weight, a.model))
+            else:
+                log("BEHAVIOUR CLONING + DIJKSTRA, gate: %s decides the direction, the planner checks it and "
+                    "overrides unsafe choices" % a.model)
     elif a.planner == "astar":
         from path_planner import LocalAStarPlanner, PlannerConfig
         pcfg = PlannerConfig(
@@ -1076,6 +1144,7 @@ def main():
                     planner.fp.draw(sv, 100, planner.fp.clear_distance((pr > 0.5).astype(np.uint8), 100))
                     planner.draw_path(sv, vis["plan"])
                     vis["seg_view"] = sv
+                    vis["planner_ref"] = planner
             elif planner is not None:
                 vis["plan"] = planner.plan_from_vision(vis, reading)
             if net is not None:

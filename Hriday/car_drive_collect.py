@@ -12,7 +12,9 @@
     Live view while driving: http://adeept6.local:8080 (green floor / red obstacles, your steering)
 
 Hold W/S to drive, A/D to steer. C = start/stop recording.
-Z / X / V = sonar servo left / right / centre (needs the 'look' patch in main.py).
+X = mark "that was a mistake" (the last 2 s are dropped from training)
+V = mark "that was a good move" (the last 2 s count double)   -> marks.csv in the session folder
+J / L / K = sonar servo left / right / centre (needs the 'look' patch in main.py).
 Path: laptop window -> ssh -> Pi (collect_bridge.py: camera + logging) -> USB -> Pico.
 """
 import glob, json, os, queue, subprocess, sys, threading, time
@@ -85,7 +87,8 @@ class Car:
         self.rec.pack(padx=16, pady=4)
         tk.Label(root, font=("DejaVu Sans Mono", 11), fg="#999", bg="#111", justify="left",
                  text="W/S or ↑/↓  drive      A/D or ←/→  steer   (hold; release = stop)\n"
-                      "C  record on/off        Z / X / V  sonar left / right / centre\n"
+                      "C  record on/off        X  mark mistake   V  mark good move\n"
+                      "J / L / K  sonar left / right / centre\n"
                       "Q / E  slower / faster   Space  stop\n"
                       "F  front distance        G  auto front distance on/off\n"
                       "R  full sonar sweep (moves sonar servo)    Esc  quit"
@@ -99,6 +102,12 @@ class Car:
         self.tick()
         self.poll_inbox()
         self.front_loop()
+
+    def flash(self, text, colour):
+        """Show a short message under the REC line for 1.5 s (mark feedback)."""
+        self.rec.config(text=text, fg=colour)
+        self.root.after(1500, lambda: self.rec.config(text=self.rec_text,
+                                                      fg="#f44" if self.recording else "#ccc"))
 
     # --- link ---------------------------------------------------------------
     def send(self, obj):
@@ -127,6 +136,13 @@ class Car:
                 self.rec_text = "%s  frames %d  segment %d" % (
                     "● REC" if msg["rec"] else "REC off", msg["frames"], msg["segment"])
                 self.rec.config(text=self.rec_text, fg="#f44" if msg["rec"] else "#ccc")
+            elif "mark_ignored" in msg:
+                self.flash(msg["mark_ignored"], "#f44")
+            elif "mark" in msg:
+                bad = msg["mark"] == "bad"
+                self.flash("%s marked at frame %d  (%s #%d)" % (
+                    "✗ MISTAKE" if bad else "✓ GOOD MOVE", msg.get("frame", -1),
+                    "X" if bad else "V", msg.get("count") or 0), "#f80" if bad else "#4f4")
             elif "look" in msg:
                 self.sonar_angle = msg["look"]
             elif msg.get("ready"):
@@ -157,8 +173,13 @@ class Car:
             self.held.add(key)
         elif k == "c":
             self.send({"cmd": "rec", "on": not self.recording})
-        elif k in ("z", "x", "v"):
-            a = {"z": self.sonar_angle + SONAR_STEP, "x": self.sonar_angle - SONAR_STEP, "v": 0}[k]
+        elif k in ("x", "v"):                              # reward marks for the last 2 s of driving
+            if not self.recording:
+                self.flash("not recording - press C first", "#f44")
+            else:
+                self.send({"cmd": "mark", "kind": "bad" if k == "x" else "good"})
+        elif k in ("j", "l", "k"):
+            a = {"j": self.sonar_angle + SONAR_STEP, "l": self.sonar_angle - SONAR_STEP, "k": 0}[k]
             self.send({"cmd": "look", "a": max(-90, min(90, a))})
         elif k == "q":
             self.speed = max(20, self.speed - 10)

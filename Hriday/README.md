@@ -12,12 +12,17 @@ What this folder contains:
    trained on our arena from automatic labels plus about 200 frames corrected by hand.
 2. **Dijkstra path planner** (`dijkstra_planner.py`). It corrects the network's map, projects it
    top-down, and plans the cheapest safe path for the robot's 29 × 20 cm safety box (26 × 17 cm robot
-   + 1.5 cm on each side). This is the main driving mode.
-3. **Black-line stop.** When the downward IR sensors see the black exit tape, the car drives on for
+   + 1.5 cm on each side).
+3. **Behaviour cloning + Dijkstra** (`train.py`, `hybrid.py`): **the main driving mode.** A steering
+   network learned from our own driving **makes the decision**; the Dijkstra planner checks it.
+   If Dijkstra has a safe path in that direction, BC's decision is executed; if not, Dijkstra's own
+   path is the fallback (`--fusion gate`, the default). Every frame records three decision
+   columns (BC, Dijkstra, final) and who steered.
+4. **Black-line stop.** When the downward IR sensors see the black exit tape, the car drives on for
    1 second, then stops.
-4. Older modes, still working: floor detection by colour (no training), a steering CNN trained by
-   behaviour cloning (`train.py`), and an A* planner on the colour floor mask (`path_planner.py`).
-5. Tools to record data, label it in the browser and train the networks on a laptop.
+5. Older modes, still working: floor detection by colour (no training), the steering CNN on its
+   own, Dijkstra on its own, and an A* planner on the colour floor mask (`path_planner.py`).
+6. Tools to record data, label it in the browser and train the networks on a laptop.
 
 All modes share the same sonar safety layer.
 
@@ -26,7 +31,8 @@ All modes share the same sonar safety layer.
 ## Run it on the robot (quick start)
 
 You need: the car with the Pico flashed (see [Setup > Pico](#pico)), the Pi 5 on the car, a laptop,
-and the trained floor/obstacle model folder `seg_final/` (`model.onnx` + `meta.json`). **Model
+and two trained model folders: the floor/obstacle network `seg_final/` and the behaviour-cloning
+steering network `bc_final/` (each `model.onnx` + `meta.json`). **Model
 files are not in git** (the repo's `.gitignore` keeps weights out); download them from the
 [`hriday-seg-final` release](https://github.com/Peace0fCake/AI-Robotics-Cranfield-Team-4/releases/tag/hriday-seg-final), or train your own (see
 [Floor / obstacle network](#floor--obstacle-network-on-the-raw-view-test-in-manual-dry-runs)):
@@ -35,15 +41,17 @@ cd Hriday && mkdir -p models
 curl -L -o seg_final.zip https://github.com/Peace0fCake/AI-Robotics-Cranfield-Team-4/releases/download/hriday-seg-final/seg_final.zip
 unzip seg_final.zip -d models/          # -> models/seg_final/model.onnx, meta.json, model.pt
 ```
+(`bc_final/` comes with the project zip; to train it yourself see
+[Behaviour cloning + Dijkstra](#behaviour-cloning--dijkstra-the-main-mode).)
 Below, `adeept6.local` is our Pi's name and `adeept` its user; change them to yours.
 
 **1. Connect the laptop to the Pi's Wi-Fi hotspot**, then copy the code and the model to the Pi:
 ```bash
 cd Hriday
-scp collect_bridge.py avoid_bridge.py path_planner.py footprint.py dijkstra_planner.py \
+scp collect_bridge.py avoid_bridge.py path_planner.py footprint.py dijkstra_planner.py hybrid.py \
     homography_default.json adeept@adeept6.local:~/
 ssh adeept@adeept6.local 'mkdir -p ~/models'
-scp -r models/seg_final adeept@adeept6.local:~/models/
+scp -r models/seg_final models/bc_final adeept@adeept6.local:~/models/
 ```
 If `adeept6.local` isn't found, use the Pi's hotspot address (ours is `10.42.0.1`).
 
@@ -55,26 +63,33 @@ pkill -f collect_bridge.py; pkill -f avoid_bridge.py
 
 **3. Dry run first: motors off, everything else live.**
 ```bash
-python3 avoid_bridge.py --planner dijkstra --seg-model ~/models/seg_final/model.onnx --dry-run
+python3 avoid_bridge.py --planner dijkstra --seg-model ~/models/seg_final/model.onnx \
+    --model ~/models/bc_final/model.onnx --dry-run
 ```
 Open **http://adeept6.local:8080** in the laptop's browser. You see the whole camera view with the
-network's floor (green) and obstacles (red), the 29 × 20 cm safety box, the planned path (yellow),
-and on the right the top-down map with "Dijkstra FRONTIER" (path found) or "Dijkstra BLOCKED". Move
+network's floor (green) and obstacles (red), the 29 × 20 cm safety box, the planner's own best path
+(yellow) and the path the car actually takes: **green** when BC's input was used, **orange** when
+Dijkstra overrode it. The second header line shows the three decision columns, e.g.
+`BC right -35 | Dijkstra right -17 | final right -17 (blend unsafe)`; the console log prints the
+same plus running percentages of who steered. On the right is the top-down map with "Dijkstra FRONTIER"
+(path found) or "Dijkstra BLOCKED". Move
 the car by hand past cards, boxes and walls and check the map and path make sense, and that the
 FPS in the top line is about 8 or more. Ctrl+C to stop.
 
 **4. Real run, slowly.**
 ```bash
-python3 avoid_bridge.py --planner dijkstra --seg-model ~/models/seg_final/model.onnx --speed 30
+python3 avoid_bridge.py --planner dijkstra --seg-model ~/models/seg_final/model.onnx \
+    --model ~/models/bc_final/model.onnx --speed 30
 ```
+Leave out `--model ...` to drive on Dijkstra alone (the planner then chooses every direction).
 The car follows the path; when it's blocked it stops, looks left and right with the sonar, reverses
 and turns. When the IR sensors see the black exit line it drives 1 more second and stops. Stay
 near the car; Ctrl+C stops it at any time, and the Pico stops the motors by itself 0.4 s after the
 last command and whenever its sonar reads under 15 cm.
 
 **5. Something wrong?** Click **Save raw** on the :8080 page at the moment the map or path looks
-wrong. The frame is saved on the Pi; copy it back with `scp 'adeept@adeept6.local:~/*.png' .`
-and use it to correct labels or tune the planner.
+wrong: the browser downloads the raw camera frame (`raw_HHMMSS.png`) to the laptop. Use it to
+correct labels or tune the planner.
 
 Useful options (all: `python3 avoid_bridge.py --help`):
 
@@ -85,6 +100,10 @@ Useful options (all: `python3 avoid_bridge.py --help`):
 | `--ir-exit-run-s 1.5` | seconds to keep driving after the black line (default 1) |
 | `--ir-exit-count 1` | IR sensors (of 3) that must see black (default 2) |
 | `--no-ir-exit-stop` | ignore the black line |
+| `--fusion gate` | How BC and Dijkstra are combined: `gate` (default: BC decides, Dijkstra checks and falls back), `check` (stricter: BC's exact angle must be clear) or `blend` (weighted) |
+| `--match safe` | `check` only: `direction` also requires BC's right/straight/left to equal Dijkstra's |
+| `--dijkstra-weight 0.75` | Blend: Dijkstra's share of the steering (0.75 = Dijkstra 75 : BC 25) |
+| `--hybrid-align-deg 15` | Gate: BC's own angle is used when clear floor lies within this many degrees of its heading |
 | `--planner astar` | the older A* planner on the colour floor mask (no model needed) |
 | `--port 0` | no live view (saves a little CPU) |
 
@@ -168,11 +187,13 @@ still load, since `meta.json` stores the architecture.
 | `pico_look_patch.txt`, `pico_guard_patch.txt` | — | The same two additions as patch notes, if you'd rather edit your own `main.py` |
 | `collect_bridge.py` | Pi | Relays commands to the Pico, records camera frames + labels while recording is on, serves the live view (:8080), reconnects automatically if the Pico's USB drops |
 | `car_drive_collect.py` | Laptop | Window for driving by keyboard (W/A/S/D, Q/E speed, C record); starts `collect_bridge.py` over ssh |
-| `prepare_dataset.py` | Laptop | Checks sessions, drops stopped and sweep frames, makes `dataset_index.csv` (with splits) and `dataset.xlsx` |
+| `prepare_dataset.py` | Laptop | Checks sessions, drops stopped and sweep frames, makes `dataset_index.csv` (with splits; `--seg-split` shares the floor/obstacle network's held-out chunks) and `dataset.xlsx` |
 | `crop_sessions.py` | Laptop | Crops old full-size sessions to the bottom half (only needed for very old data) |
 | `car_dataset.py` | Laptop | PyTorch `Dataset` over `dataset_index.csv` (for your own experiments) |
-| `train.py` | Laptop | Trains the CNN, writes `model.onnx`, `model.pt`, `meta.json`, `test_preview.jpg` |
-| `avoid_bridge.py` | Pi | Autonomous driving: floor detection only, `--model` for the CNN, `--planner astar` (LAB mask) or `--planner dijkstra --seg-model` (network); live view, "Set floor" button |
+| `train.py` | Laptop | Trains the behaviour-cloning steering CNN (`--init-from-seg` starts it from the floor/obstacle network), writes `model.onnx`, `model.pt`, `meta.json`, `test_preview.jpg` |
+| `avoid_bridge.py` | Pi | Autonomous driving: floor detection only, `--model` for the CNN, `--planner astar` (LAB mask), `--planner dijkstra --seg-model` (network), or both networks for behaviour cloning + Dijkstra; live view, "Set floor" button |
+| `hybrid.py` | Pi | Behaviour cloning + Dijkstra arbiter: BC's chosen direction is checked on the planner's map; BC steers, or the planner follows BC's direction, or overrides |
+| `eval_hybrid.py` | Laptop | Offline evaluation on held-out frames: BC alone vs Dijkstra alone vs BC + Dijkstra |
 | `fov_check.py` | Pi | Shows the camera's whole field of view in the browser, lets you drag the region the camera should use (saved to `~/fov_select.json`) |
 | `seg_model.py` | Laptop | Floor/obstacle network (MobileNetV2 + decoder) and its OpenCV-safe ONNX export |
 | `seg_labels.py` | Laptop | Automatic floor/obstacle labels for raw-view sessions (floor grown outward from the bumper) |
@@ -186,7 +207,7 @@ still load, since `meta.json` stores the architecture.
 | `features.py` | Laptop | Shows the CNN's learned conv1 filters and the feature maps of every layer for one image |
 | `path_planner.py` | Pi | A* planner on the colour floor mask (`--planner astar`); also the shared plan result, sonar injection, Pure Pursuit and map drawing used by the Dijkstra planner |
 | `homography_default.json` | Pi | Camera-to-floor mapping used by the A* planner |
-| `test_path_planner.py`, `test_dijkstra_planner.py` | Laptop | Unit tests (`python3 -m pytest -q test_*.py`), no robot needed |
+| `test_path_planner.py`, `test_dijkstra_planner.py`, `test_hybrid.py` | Laptop | Unit tests (`python3 -m pytest -q test_*.py`), no robot needed |
 
 ---
 
@@ -281,7 +302,25 @@ python3 car_drive_collect.py --out=~/car_dataset_raw1 --raw-view   # whole camer
 python3 car_drive_collect.py --out=~/car_dataset_v1            # add --region for the region view
 python3 car_drive_collect.py --out=~/car_dataset_v1 --view-model=~/model/model.onnx   # show a model's opinion
 ```
-Controls: W/S drive, A/D steer, Q/E speed, **C start/stop recording**, Esc quit. The live view at
+Controls: W/S drive, A/D steer, Q/E speed, **C start/stop recording**, J/L/K sonar servo
+left/right/centre, Esc quit.
+
+**Reward marks while recording:** press **X** right after a mistake (wrong turn, clipped a card) and
+**V** right after a good move. Each press is logged with the current frame in `marks.csv` in the
+session folder (the window flashes "MISTAKE" or "GOOD MOVE" to confirm; marks are ignored when not
+recording). For training, the 2 s before an X are dropped and the 2 s before a V count double.
+
+**Reward scoring (reward-weighted behaviour cloning):** after copying the sessions to the laptop,
+```bash
+python3 reward_scoring.py --root ~/car_dataset_raw1      # writes <session>/reward.csv
+python3 train.py --root ~/car_dataset_raw1 --reward --init-from-seg models/seg_final ...
+```
+gives every frame a weight from the run result (black line crossed or not), the X/V marks, sonar
+near-misses (< 20 cm), good avoidances, dithering and stalls (rules at the top of
+`reward_scoring.py`). Training weights each frame's steering loss by it; weight-0 frames are never
+learned from.
+
+The live view at
 :8080 shows your steering, plus the model's left/straight/right/blocked bars if you passed
 `--view-model`. The overlay is never saved into the data.
 
@@ -375,11 +414,64 @@ Watch it in a dry run (4th panel: top-down grid + path, path also drawn on panel
 ```bash
 python3 seg_live.py models/seg_final
 ```
-Run it on the car (dry run first):
+Run it on the car on its own (dry run first; add `--model ~/models/bc_final/model.onnx` for
+behaviour cloning + Dijkstra, below):
 ```bash
 python3 avoid_bridge.py --planner dijkstra --seg-model ~/models/seg_final/model.onnx --dry-run
 ```
 `--planner astar` still runs the old A* planner on the LAB floor mask.
+
+### Behaviour cloning + Dijkstra (the main mode)
+
+BC decides and the planner checks; the planner has the last word only when BC's way is unsafe
+(`hybrid.py`). Why BC first: there is no goal point, so Dijkstra's own choice is just the cheapest
+open floor, and in a cluster of obstacles it circles back to the empty area the car came from.
+
+**Blend (`--fusion blend --dijkstra-weight 0.75`).** Final steering =
+0.75 × Dijkstra's steering + 0.25 × BC's steering. That heading is checked on the planner's inflated
+map, from the safety box to 40 cm past the first row the camera sees; if it is not clear, Dijkstra's
+own steering is used (`Dijkstra, blend unsafe`), because its path is collision-free by
+construction. No path at all: `blocked`. Each frame records three decision columns, BC's, Dijkstra's
+and the final one.
+
+**Gate (default, `--fusion gate`).** The learned driver decides the direction; the planner
+checks it and, only when it must, overrides. (`--fusion check` is a stricter version: BC's exact
+angle must be clear, otherwise Dijkstra's own path; on the round-2 test frames it kept BC's decision
+on only 19% of frames with a path, against 50% for gate.)
+
+1. **Behaviour cloning (BC).** `train.py` learns, from frames of us driving the car by hand on the
+   **raw view**, to output P(right), P(straight), P(left) and P(blocked). Its feature extractor starts
+   from the trained floor/obstacle network (`--init-from-seg models/seg_final`), whose features
+   already separate floor from obstacles in this arena, so the few thousand driving frames go into
+   learning *how to drive*, not *what a box looks like*.
+2. **Dijkstra check.** Each frame the planner has already searched its map (above) and knows the
+   cheapest collision-free cost to every reachable cell. The arbiter asks: *is there reachable floor,
+   at least 30 cm ahead, in the direction BC chose?* (right = bearings −90…−10°, straight = −20…+20°,
+   left = +10…+90°).
+   - **Yes, close to BC's own heading** (within `--hybrid-align-deg`, 15°) **and the straight line
+     along that heading is clear** of inflated obstacles: **BC's steering angle drives** (`BC`).
+   - **Yes, but only at a gentler angle:** the car follows the planner's path in BC's direction
+     (`BC direction, Dijkstra path`).
+   - **No:** the planner **overrides** with its own best path in any direction (`Dijkstra override`).
+   - **No path at all:** `blocked` → sonar check, reverse, turn. BC's own P(blocked) also stops the
+     car, but only when the planner sees less than 60 cm of room; otherwise it just slows the car.
+3. **Why the direction and not BC's exact arc?** With the camera 15 cm up, the floor closer than
+   ~38 cm in front of the safety box is never visible, and a sharp turn's arc lies almost entirely in
+   that blind zone, so an arc check would pass anything. Checking the direction against floor the
+   camera has actually seen is the honest test.
+
+Train and evaluate (laptop):
+```bash
+python3 prepare_dataset.py --root ~/car_dataset_raw1 --seg-split      # same held-out chunks as the seg network
+python3 train.py --root ~/car_dataset_raw1 --out models/bc_final --init-from-seg models/seg_final
+python3 eval_hybrid.py --root ~/car_dataset_raw1 --bc models/bc_final --seg models/seg_final
+```
+`eval_hybrid.py` runs exactly what the car runs on every forward-driving test frame (held out from
+both networks) and compares BC alone, Dijkstra alone, gate and blend: agreement with the human
+driver, how often the commanded heading is clear on the planner's map, how often each stops, who
+steered, and how many of BC's unsafe choices (heading not clear on the map) each combined mode
+corrected. It writes `hybrid_eval.json`, `hybrid_decisions.csv` (one row per frame: human, BC,
+Dijkstra, gate and blend decisions) and `hybrid_examples.jpg` into the BC model folder.
 
 **Black line (IR):** when at least 2 of the 3 downward IR sensors see black on 2 readings in a row,
 the car drives straight for 1 more second (`--ir-exit-run-s`), then stops for good (state

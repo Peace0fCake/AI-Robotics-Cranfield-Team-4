@@ -283,7 +283,47 @@ class DijkstraPlanner:
         res.extra.update(planner="Dijkstra", reachable=float(reach.sum()), unsure=float(unsure.sum()),
                          path_cost=float(dist[goal]) if goal is not None and np.isfinite(dist[goal]) else -1.0)
         res.prob_grid, res.dist = g, dist
+        res.parent, res.start = parent, start
         return res
+
+    def plan_in_sector(self, plan, lo_deg, hi_deg, target_deg=None, align_weight=0.5, depth_cap_cm=60.0):
+        """Best reachable goal whose bearing from the car lies in [lo_deg, hi_deg] (+ = left), from
+        the same Dijkstra search as `plan` (no new search: Dijkstra already knows the cheapest cost
+        to every cell). Used by hybrid.py to follow the behaviour-cloning network's chosen
+        direction safely. With target_deg, goals are scored by how close their bearing is to it
+        (align_weight cells of score per degree) and progress only counts up to depth_cap_cm, so
+        the car turns as much as BC asked unless obstacles force a smaller turn.
+        Returns (steer_deg, path, goal, depth_cm) or None if that direction has no reachable
+        floor at least --min-frontier-cm ahead."""
+        cfg = self.cfg
+        if getattr(plan, "dist", None) is None or plan.floor_grid is None:
+            return None
+        start, dist = plan.start, plan.dist
+        cand = np.isfinite(dist) & (plan.floor_grid > 0)
+        if not cand.any():
+            return None
+        rr, cc = np.nonzero(cand)
+        depth = (start[0] - rr).astype(np.float32)
+        bearing = np.degrees(np.arctan2(-(cc - start[1]).astype(np.float32), np.maximum(depth, 0.5)))
+        ok = (bearing >= lo_deg) & (bearing <= hi_deg) & (depth * cfg.cell_cm >= cfg.min_frontier_cm)
+        if not ok.any():
+            return None
+        rr, cc, depth = rr[ok], cc[ok], depth[ok]
+        if target_deg is None:
+            score = cfg.depth_weight * depth - cfg.cost_weight * (dist[rr, cc] - depth)
+        else:
+            cap = depth_cap_cm / cfg.cell_cm
+            score = (cfg.depth_weight * np.minimum(depth, cap) - cfg.cost_weight * (dist[rr, cc] - depth)
+                     - align_weight * np.abs(bearing[ok] - target_deg))
+        i = int(np.argmax(score))
+        goal = (int(rr[i]), int(cc[i]))
+        path = self.backtrack(plan.parent, goal)
+        if len(path) < 2:
+            return None
+        pcfg = PlannerConfig(rows=cfg.rows, cols=cfg.cols, cell_cm=cfg.cell_cm, lookahead_cm=cfg.lookahead_cm,
+                             wheelbase_cm=cfg.wheelbase_cm, steer_limit=cfg.steer_limit, steer_gain=cfg.steer_gain)
+        steer, _, _ = pure_pursuit_steer(path, start, pcfg)
+        return float(steer), path, goal, float(depth[i]) * cfg.cell_cm
 
     # ------------------------------------------------------------------ drawing
     def draw_path(self, img, plan, color=(0, 255, 255)):

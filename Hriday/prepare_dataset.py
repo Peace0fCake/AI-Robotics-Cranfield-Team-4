@@ -52,6 +52,10 @@ def main():
     ap.add_argument("--keep-sweeps", action="store_true",
                     help="keep frames taken during sonar sweeps / RL actions")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seg-split", action="store_true",
+                    help="use train_seg.py's split (50-frame chunks by frame number) instead, so a "
+                         "frame held out from the floor/obstacle network is held out here too - "
+                         "needed to evaluate behaviour cloning + Dijkstra on frames neither saw")
     args = ap.parse_args()
     root = os.path.expanduser(args.root)
 
@@ -98,6 +102,10 @@ def main():
         keys.loc[order[n - n_te - n_va:n - n_te], "split"] = "val"
     keys = keys.drop(columns="u")
     df = df.merge(keys, on=["session", "segment", "chunk"], how="left")
+    if args.seg_split:
+        from train_seg import chunk_split                 # same hash as the segmentation network
+        df["split"] = [chunk_split(sess, int(fid)) for sess, fid in zip(df.session, df.frame_id)]
+        print("split: train_seg.py chunks (shared with the floor/obstacle network)")
 
     df.to_csv(os.path.join(root, "dataset_index.csv"), index=False)
 
