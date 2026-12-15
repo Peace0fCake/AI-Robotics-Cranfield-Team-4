@@ -1,16 +1,16 @@
-# Dijkstra + `robot_lab_v5` CNN Path Planning (`dijkstra_CNN`)
+# Dijkstra + `robot_lab_v5` Path Planning (`dijkstra_CNN`)
 
 Autonomous vision + sonar obstacle avoidance for the **Adeept Smart RC Car Kit** (Raspberry Pi 5 + Camera Module 3 + Raspberry Pi Pico + HC-SR04 servo-mounted ultrasonic sonar + 3 downward IR line sensors).
 
-This folder builds on the `hriday` Dijkstra planner (`dijkstra_planner.py`) and upgrades it to consume **`robot_lab_v5`'s 10-bin obstacle/free-floor CNN** (`models/v5/encoder_heads.onnx` + `encoder_meta.json`, kept completely unmodified) with calibrated physical measurements from `adeept6`, physical gap-width filtering, balanced camera/sonar fusion, smooth stall-free Ackermann steering, and a `STANDBY` live stream (`:8080`).
+This folder builds on `dijkstra_planner.py` and feeds it **`robot_lab_v5`'s 10-bin obstacle/free-floor CNN** (`models/v5/encoder_heads.onnx` + `encoder_meta.json`, kept unmodified) with measured hardware offsets from `adeept6`, physical gap-width filtering, balanced camera/sonar fusion, smooth stall-free Ackermann steering, and a `STANDBY` live stream (`:8080`).
 
 ---
 
-## 1. New Physical Measurements (Measured on `adeept6`)
+## 1. Physical Measurements (Measured on `adeept6`)
 
-Early runs suffered from obstacle collisions because assumed dimensions and uncompensated sensor offsets did not match the actual hardware. All physical dimensions were re-measured directly on the robot with a ruler and verified live at a true **50 cm** obstacle distance:
+Early runs hit obstacles because assumed dimensions and sensor offsets did not match the hardware. All dimensions were re-measured on the robot and verified live at **50 cm** from the front bumper:
 
-| Parameter | Previous / Assumed | New Measured / Calibrated | Where Applied |
+| Parameter | Previous / Assumed | Measured / Calibrated | Where Applied |
 |---|---|---|---|
 | **Robot length** | `26.0 cm` | **`26.0 cm`** | `footprint.py` (`ROBOT_LENGTH_CM`) |
 | **Robot width** | `17.0 cm` | **`18.0 cm`** (`17 cm` chassis + `1 cm` front-wheel steer swing) | `footprint.py` (`ROBOT_WIDTH_CM`), safety box `29 × 21 cm` |
@@ -21,88 +21,102 @@ Early runs suffered from obstacle collisions because assumed dimensions and unco
 | **Camera lens → sonar face** | — | **`8.0 cm`** | Hardware layout reference |
 | **Sonar face → front bumper** | `0.0 cm` (uncompensated) | **`5.5 cm`** | `avoid_bridge.py` (`--sonar-offset-cm 5.5`) |
 | **Sonar height from floor** | — | **`4.5 cm`** (centre of sensor) | Hardware layout reference |
-| **Obstacle inflation radius** | `10.0 cm` | **`12.0 cm`** (`9.0 cm` half-width + `3.0 cm` margin per side — keeps `>= 28–30 cm` two-obstacle gaps open & centered) | `dijkstra_planner.py`, `avoid_bridge.py` |
-| **Minimum passable gap width** | Not checked | **`24.0 cm`** (`18 cm` robot + `3 cm/side` margin) | `path_planner.py` (`v5_narrow_gap_mask`), `--min-gap-cm 24.0` |
-| **Sonar close-stop distance** | `15.0 cm` | **`22.0 cm`** (from front bumper; servo held steady at `0°` during `DRIVE` to prevent `0.2 s` settle dropouts) | `avoid_bridge.py` (`--stop-cm 22.0`, `--slow-cm 45.0`) |
+| **Obstacle inflation radius** | `10.0 cm` | **`11.5 cm`** (`9.0 cm` half-width + `2.5 cm/side` margin — keeps `~26–35 cm` gaps open) | `dijkstra_planner.py`, `avoid_bridge.py` |
+| **Minimum passable gap width** | Not checked | **`21.0 cm`** (`18 cm` robot + `3 cm` total clearance) | `path_planner.py` (`v5_narrow_gap_mask`), `--min-gap-cm 21.0` |
+| **Sonar close-stop distance** | `15.0 cm` | **`22.0 cm`** (from front bumper; servo held steady at `0°` during `DRIVE`) | `avoid_bridge.py` (`--stop-cm 22.0`, `--slow-cm 45.0`) |
 
-### Live 50 cm Calibration Verification
-With an obstacle card placed at an exact **50 cm** from the front bumper:
-- **Sonar:** raw reading `~57 cm` − `5.5 cm` bumper offset = **`51.5 cm`**
-- **`v5` CNN:** raw reading `62–66 cm` − `14.0 cm` lens-to-bumper offset = **`48–52 cm`** (card sits squarely on the `50 cm` radar grid line)
+### Live 50 cm Verification
+With an obstacle card placed **50 cm** ahead of the front bumper:
+- **Sonar:** raw `~57 cm` − `5.5 cm` offset = **`51.5 cm`**
+- **`v5` CNN:** raw `62–66 cm` − `14.0 cm` offset = **`48–52 cm`**
 
-Both sensors now share the exact same **`0 cm = front bumper`** origin without either sensor overpowering the other.
+Both sensors share the exact same **`0 cm = front bumper`** origin.
 
 ---
 
 ## 2. Issues Identified & Fixes Applied
 
-### A. Measurement & Perception Issues (Why the Robot Previously Hit Obstacles)
+### A. Perception & Path Planning
+1. **Uncompensated sensor-to-bumper offsets:** Subtracted `--v5-lens-offset-cm 14.0` in `v5_head_to_grid` and `--sonar-offset-cm 5.5` before `Controller.step` and `DijkstraPlanner`.
+2. **Gap width & obstacle clearance vs. robot width:** Updated width to **`18.0 cm`**, added row-by-row physical gap-width filtering (`v5_narrow_gap_mask` against **`21.0 cm`**), tuned Euclidean inflation to **`11.5 cm`**, and set `--v5-thresh-adj 0.40` so cards don't steal adjacent bins and seal passable `~26–35 cm` gaps.
+3. **Blind-zone sonar injection sealing open gaps:** Tightened `v5` sonar grid injection to **`<= 26 cm`** with a compact `4–8 cm` half-width (`10 cm` at `<= stop_cm`) so single echoes don't wall off open side gaps, while `2.0 s` dead-reckoned memory keeps near obstacles remembered in the camera blind spot.
+4. **Path jumping while driving:** Added motion-tracked goal continuity (`_goal_xy` advances and rotates with car motion), distance-aware `v5` smoothing (damps jitter when straight/still, drops lag during sharp turns), and an `18`-frame (`~1.2 s`) side-commitment hold so the yellow path stays steady.
+5. **False `floor_m` walls & crossing the black exit line:** When forward sonar confirms open space (`>= 60 cm`) with no CNN obstacle card, false `floor_m` dips on glare/seams are lifted. Wide horizontal black exit tape (`>= 55 px` span, no CNN card, open sonar) becomes the `black_line` Dijkstra goal and is remembered across the blind zone so the car drives over it until IR stops.
 
-1. **Uncompensated sensor-to-bumper offsets:**
-   - *Issue:* Neither the `5.5 cm` sonar setback nor the true `14.0 cm` camera-to-bumper distance was properly subtracted, causing both sensors to report obstacles farther away than the physical front bumper.
-   - *Fix:* Subtracted `--v5-lens-offset-cm 14.0` in `v5_head_to_grid` and `--sonar-offset-cm 5.5` before `Controller.step` and `DijkstraPlanner`.
-2. **Not comparing CNN opening widths and turning corner sweep against robot dimensions:**
-   - *Issue:* Earlier planning used a `17 cm` width (`10–12.5 cm` inflation) and did not check whether gaps between two obstacles or between an obstacle and a wall were physically wider than the robot. In addition, when turning `±22°–26°`, the front bumper corners of the `26 cm`-long chassis sweep an extra `~3.1 cm` laterally beyond the straight `9 cm` half-width, causing corner clips.
-   - *Fix:*
-     - Updated robot width to **`18.0 cm`** and added row-by-row physical gap width filtering (`v5_narrow_gap_mask`) comparing every contiguous open `v5` bin run (`k_bins * bin_scale * (z + 14.0)`) against **`24.0 cm`**, sealing impassable obstacle-to-obstacle and obstacle-to-wall gaps all the way behind the obstacle plane so perspective fan-out never reopens them.
-     - Calibrated exact Euclidean inflation to **`12.0 cm`** (`9.0 cm` half-width + `3.0 cm` margin per side) with strong proximity centering (`prox_weight = 6.0`): wider inflation (`14.5 cm` per side = `29 cm` combined) sealed passable `~30 cm` gaps between two cards, whereas `12.0 cm` keeps real gaps open while centering the car down the middle.
-3. **Split-bin card misses in the 10-bin CNN:**
-   - *Issue:* A narrow card sitting across the boundary of two `v5` bins could produce `p >= 0.50` in one bin and `0.25–0.45` in the adjacent bin, leaving half the card unmarked.
-   - *Fix:* Added neighbor-bin hysteresis (`v5_present_mask`, `--v5-thresh 0.50`, `--v5-thresh-adj 0.25` within `±25 cm` of a strong bin) without modifying `robot_lab_v5`.
-4. **Camera blind-zone handoff gap (`25–37 cm`) & memory wipe around the bumper:**
-   - *Issue:* At `14.5 cm` height and `-2.8°` upward pitch, the camera cannot see floor closer than `~35–37 cm` ahead of the bumper. Previously, `v5` sonar grid injection stopped at `25 cm` (leaving a `25–37 cm` unguarded zone) and blind-spot obstacle memory erased a `40 × 20 cm` box around the start cell, forgetting obstacles sitting next to the left/right front bumper corners.
-   - *Fix:* Extended `v5` sonar grid injection to **`36.0 cm`** (strictly inside the camera blind zone; still never overrides the camera at `>= 40 cm`), increased blind-spot memory decay to **`2.0 s`**, and tightened memory start-clearance to a minimal circular radius (`inflate_cm + 2.5 cm`) so obstacles near the side corners stay remembered without trapping the start cell.
-5. **Domain mismatch with `seg_final` on white floor:**
-   - *Issue:* `models/seg_final` (trained in a different arena) misclassified bright white arena floor as obstacle.
-   - *Fix:* Switched the Dijkstra input pipeline to `robot_lab_v5` (`--v5-encoder ~/lab/models/v5`), keeping `robot_lab_v5` completely untouched (`~2.5–4 ms` planning, `15 FPS` on Pi 5).
-
-### B. Steering, Turning & Recovery Issues
-
-1. **Full-lock steering scrub stalls (`±35°`):**
-   - *Issue:* Commanding full `±35°` Ackermann lock scrubbed the front tyres and stalled the TT drive motor even on open floor.
-   - *Fix:* Capped `--drive-steer-max 26`, `--turn-steer-max 22`, and `--reverse-steer 20`; tuned Pure Pursuit (`--planner-steer-gain 1.25`, adaptive lookahead `26–42 cm` with chord-clearance guard, `--steer-smooth 0.4`); and applied `--turn-boost 6` from `|steer| >= 20°` (`--speed 36`, `--min-speed 33`, `--reverse-speed 38`).
-2. **Over-sharp turnarounds & left/right steering oscillation:**
-   - *Issue:* When turning around to find the exit or approaching a centered card, the robot snapped sharply or oscillated between passing left and right.
-   - *Fix:* Added side-commitment hysteresis (`side_hysteresis = 2.5`), gentler turnaround durations (`--turn-s 0.7`, `--reverse-s 0.75`), and disabled mid-range `INSPECT/BACKOFF` (`--inspect-cm 0`).
-3. **Wrong turns during sonar `CHECK` (missed-echo bug):**
-   - *Issue:* Angled cards reflect ultrasonic pings away, returning `None`. The original `CHECK` routine substituted `300 cm` for `None` and picked `max()`, repeatedly turning toward angled obstacles.
-   - *Fix:* `CHECK` now records only real numeric echoes, compares `np.median`, and only overrides the camera when both sides have real echoes differing by `>= 10 cm` or one side is `< 25 cm`.
-4. **Late sonar stop (`15 cm`), servo-twitch sonar dropouts (`--`), & blind forward `TURN`:**
-   - *Issue:* `--stop-cm 15` left too little braking margin (bumping down to `5–11 cm`), twitching the sonar servo `0° ↔ ±15°` during `DRIVE` repeatedly triggered the `0.2 s` settle lockout (leaving sonar blind as `--` for 4+ s), `CHECK` sometimes skipped reverse into a close obstacle, `TURN` ignored `v5` blocks, and `DRIVE` waited `6` frames before stopping.
-   - *Fix:*
-     - Raised **`--stop-cm` to `22.0 cm`** (`--slow-cm 45.0`), held the sonar servo steady at **`0°` during `DRIVE`** for continuous `10 Hz` forward pings (while keeping `±45°` sweeps in `CHECK` and `±30°` aiming in `TURN`), and disabled `skip_reverse` whenever `plan.blocked`.
-     - `TURN` now aborts immediately if `v5+Dijkstra` reports a close block (`d <= 25 cm` for 2 frames), even when sonar misses an echo.
-     - Added a **`0.35 s` post-`TURN` `SETTLE` pause** (`--turn-settle-s 0.35`, `v=0`, steering & sonar centered) so the camera captures a blur-free frame and the sonar gets a fresh centered ping before deciding whether to `DRIVE` or escape.
-     - In `DRIVE`, close blocks (`d <= 25 cm`) trigger in **2 frames** (`--planner-close-block-frames 2`) and the car **brakes immediately (`v=0`)** during block confirmation instead of rolling forward.
-5. **False `EXIT CROSSED` stops on obstacle cards:**
-   - *Issue:* Grazing an obstacle card with black printed borders tripped the downward IR exit-line detector and halted the run prematurely.
-   - *Fix:* Finish-line stop now requires all 3 IR sensors (`--ir-exit-count 3`), 2 consecutive frames, `2.0 s` startup grace (`--ir-exit-grace-s 2.0`), forward `DRIVE` state only, `not plan.blocked`, `patch_ok`, and `sonar >= 27 cm` (`stop_cm + 5 cm`).
+### B. Steering, Turning & Recovery
+1. **Steering scrub stalls:** Capped `--drive-steer-max 26`, `--turn-steer-max 22`, `--reverse-steer 20`; tuned Pure Pursuit (`--planner-steer-gain 1.25`, lookahead `26–42 cm`, `--steer-smooth 0.4`); set `--speed 35`, `--min-speed 34`, `--reverse-speed 36`, `--turn-boost 4` (`|steer| >= 15°`).
+2. **Wrong turns in `CHECK`:** `CHECK` records only real numeric echoes (no `300 cm` substitution for missed echoes), compares `np.median` with `--check-diff-cm 5`, and avoids any side `<= 22 cm` if the opposite side is farther.
+3. **Late sonar stops & blind `TURN`:** Raised `--stop-cm 22.0`, held sonar steady at `0°` during `DRIVE` (preventing `0.2 s` servo-settle dropouts), kept auto-exposure ON in `--v5-encoder` mode, shortened `--turn-s 0.55`, added a `0.35 s` post-`TURN` `SETTLE` pause, and enabled `2`-frame immediate braking on close blocks (`d <= 25 cm`).
+4. **False `EXIT CROSSED` stops:** Finish-line stop requires all 3 downward IR sensors (`--ir-exit-count 3`), 2 consecutive frames, `2.0 s` startup grace (`--ir-exit-grace-s 2.0`), forward `DRIVE` state, and clear sonar (`>= 27 cm`).
 
 ---
 
-## 3. Quick Start (Raspberry Pi 5)
+## 3. Quick Start (Step-by-Step)
 
-### Deploy & Run in `STANDBY` Mode (Recommended for Recording)
+Run **one step at a time** — do not paste `[Laptop]` and `[Pi SSH]` commands together.
+
+### Requirements
+- Laptop connected to the Raspberry Pi 5's Wi-Fi hotspot (`10.42.0.1`).
+- Raspberry Pi Pico flashed with `pico_main_avoid.py` and plugged into the Pi via USB.
+- Unmodified `robot_lab_v5` model on the Pi at `~/lab/models/v5/` (`encoder_heads.onnx` + `encoder_meta.json`) and `~/venv-robot/bin/python`.
+
+### Step 1 — `[Laptop]` Open a terminal inside `dijkstra_CNN/` and create the Pi folder
 ```bash
-# 1. Copy runtime files to /tmp/dijkstra_nav on the Pi (does not modify ~/lab or /home/adeept)
-ssh adeept@10.42.0.1 "mkdir -p /tmp/dijkstra_nav"
-scp avoid_bridge.py collect_bridge.py dijkstra_planner.py path_planner.py \
-    footprint.py homography_default.json test_dijkstra_planner.py \
-    adeept@10.42.0.1:/tmp/dijkstra_nav/
+ssh adeept@10.42.0.1 "mkdir -p /tmp/dijkstra_cnn_run"
+```
+*(Uses `/tmp/dijkstra_cnn_run` so `~/lab` and permanent files on the Pi are never overwritten.)*
 
-# 2. Launch in STANDBY mode (motors off until you click GO on :8080)
-ssh adeept@10.42.0.1 "cd /tmp/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py \
-    --wait-go --planner dijkstra --v5-encoder ~/lab/models/v5"
+### Step 2 — `[Laptop]` Copy the files to the Pi
+```bash
+scp avoid_bridge.py collect_bridge.py dijkstra_planner.py path_planner.py footprint.py homography_default.json test_dijkstra_planner.py adeept@10.42.0.1:/tmp/dijkstra_cnn_run/
 ```
 
-Open **`http://10.42.0.1:8080`** in your browser:
-1. Refresh once, position the robot, and start screen recording.
-2. Press the green **`GO`** button (triggers `/api/go` in the background with no page reload and zero missed frames).
+### Step 3 — `[Laptop]` Log in to the Pi
+```bash
+ssh adeept@10.42.0.1
+```
+
+### Step 4 — `[Pi SSH]` Stop any old camera script
+Only one script can use the Pi camera and port `8080` at a time:
+```bash
+pkill -INT -f '[a]void_bridge.py'; pkill -INT -f '[c]ollect_bridge.py'
+```
+
+### Step 5 — `[Pi SSH]` Move into `/tmp/dijkstra_cnn_run`
+```bash
+cd /tmp/dijkstra_cnn_run
+```
+
+### Step 6 — `[Pi SSH]` Start `avoid_bridge.py` (pick ONE option)
+
+**Option A — `STANDBY` mode with browser `GO` button (recommended):**
+```bash
+~/venv-robot/bin/python -u avoid_bridge.py --wait-go --planner dijkstra --v5-encoder ~/lab/models/v5
+```
+
+**Option B — Start driving immediately (no `GO` button needed):**
+```bash
+~/venv-robot/bin/python -u avoid_bridge.py --planner dijkstra --v5-encoder ~/lab/models/v5
+```
+
+**Option C — Dry run (motors off, camera + Dijkstra radar only):**
+```bash
+~/venv-robot/bin/python -u avoid_bridge.py --dry-run --planner dijkstra --v5-encoder ~/lab/models/v5
+```
+
+### Step 7 — `[Browser]` View live & press `GO` (for Option A)
+1. Open **`http://10.42.0.1:8080`** (press **`F5`** if the tab was already open).
+2. Place the robot on the white arena floor.
+3. Click the green **`GO`** button to start driving.
+
+### Step 8 — `[Pi SSH]` Stop the robot
+- **Automatic stop:** When all 3 downward IR sensors cross the black exit line, the car drives straight for `1.0 s` and stops (`EXIT_DONE`).
+- **Manual stop:** Press **`Ctrl+C`** in the `[Pi SSH]` terminal (motors stop and servos center).
 
 ### Live `:8080` Radar Overlay
-- **Distance rings:** `50cm`, `100cm`, `150cm` (measured from the front bumper).
-- **Header:** planner mode, latency (`ms`), active steering, max path depth (`D: XXcm`), widest CNN opening beside the nearest obstacle (`Gap: XXcm`), and IR sensor status.
-- **Legend:** `Free Floor` (green) | `Blind / Unseen` (black) | `Obstacle` (red) | `Buffer` (purple `12.0 cm` inflation) | `Sonar` (orange close echoes `<= 36 cm`).
+- **Distance rings:** `50cm`, `100cm`, `150cm` (from the front bumper).
+- **Header:** planner mode, latency (`ms`), steering, max path depth (`D: XXcm`), widest CNN gap (`Gap: XXcm`), and IR status.
+- **Legend:** `Free Floor` (green) | `Blind / Unseen` (black) | `Obstacle` (red) | `Buffer` (purple `11.5 cm` inflation) | `Sonar` (orange close echoes `<= 26 cm`).
 
 ---
 
@@ -115,11 +129,12 @@ Open **`http://10.42.0.1:8080`** in your browser:
 | `--v5-encoder PATH` | `None` | Path to unmodified `robot_lab_v5` model folder (`encoder_heads.onnx` + `encoder_meta.json`) |
 | `--v5-lens-offset-cm` | `14.0` | Measured camera lens → front bumper distance (cm) |
 | `--sonar-offset-cm` | `5.5` | Measured sonar face → front bumper distance (cm) |
-| `--v5-thresh` / `--v5-thresh-adj` | `0.50` / `0.25` | Strong bin threshold & neighbor-bin hysteresis threshold |
-| `--min-gap-cm` | `24.0` | Minimum passable physical gap width (cm) from `v5` bins |
+| `--v5-thresh` / `--v5-thresh-adj` | `0.50` / `0.40` | Strong bin threshold & neighbor-bin hysteresis threshold |
+| `--min-gap-cm` | `21.0` | Minimum passable physical gap width (cm) from `v5` bins |
 | `--stop-cm` / `--slow-cm` | `22.0` / `45.0` | Sonar front-bumper emergency stop & deceleration distances (cm) |
+| `--speed` / `--min-speed` | `35` / `34` | Cruise & minimum drive motor `%` (`--reverse-speed 36`, `--turn-boost 4`) |
 | `--drive-steer-max` / `--turn-steer-max` | `26` / `22` | Steering caps (deg) to prevent Ackermann scrub stalls |
-| `--turn-settle-s` | `0.35` | Post-`TURN` pause (s) for blur-free camera + centered sonar check |
+| `--turn-s` / `--turn-settle-s` | `0.55` / `0.35` | Turn recovery duration (s) & post-`TURN` pause (s) |
 | `--planner-close-block-frames` | `2` | Fast close-obstacle (`d <= 25 cm`) block confirmation frames |
 | `--ir-exit-count` | `3` | Downward IR sensors (of 3) required for black exit-line stop |
 
@@ -127,14 +142,16 @@ Open **`http://10.42.0.1:8080`** in your browser:
 
 ## 5. Unit Tests
 
-All **19 unit tests** (Dijkstra correctness, safety-box clearance, `v5` obstacle bypass, passable two-obstacle gap routing, split-bin hysteresis, narrow obstacle-to-wall & obstacle-to-obstacle gap rejection, blind-zone sonar handoff, side-corner memory, and `Controller` `22 cm` sonar stop / steady `DRIVE` aim / brake / `TURN`-abort / `SETTLE` safety) run without hardware:
+All **34 unit tests** run without hardware:
 
 ```bash
-# Locally (runs 18 planner tests; skips Linux termios controller test on Windows)
+# [Laptop] (skips Linux-only controller tests on Windows)
 python test_dijkstra_planner.py
+```
 
-# On Raspberry Pi 5 (runs all 19/19 planner + controller tests)
-cd /tmp/dijkstra_nav && ~/venv-robot/bin/python test_dijkstra_planner.py
+```bash
+# [Pi SSH] (runs all 34/34 planner + controller tests)
+cd /tmp/dijkstra_cnn_run && ~/venv-robot/bin/python test_dijkstra_planner.py
 ```
 
 ---
@@ -144,10 +161,10 @@ cd /tmp/dijkstra_nav && ~/venv-robot/bin/python test_dijkstra_planner.py
 | File | Role |
 |---|---|
 | `avoid_bridge.py` | Main Pi 5 autonomous controller (`DRIVE`/`CHECK`/`REVERSE`/`TURN`/`SETTLE`/`EXIT_RUN`/`STANDBY`), sonar fusion, `:8080` MJPEG stream |
-| `dijkstra_planner.py` | Single-source 8-connected Dijkstra planner, Euclidean inflation (`12.0 cm`), blind-spot obstacle memory, side hysteresis, Pure Pursuit |
+| `dijkstra_planner.py` | Single-source 8-connected Dijkstra planner, Euclidean inflation (`11.5 cm`), blind-spot memory, path commitment, exit-tape goal, Pure Pursuit |
 | `path_planner.py` | `V5Encoder` ONNX wrapper, `v5_present_mask`, `v5_narrow_gap_mask`, `v5_head_to_grid`, and `:8080` radar overlay renderer |
 | `footprint.py` | Measured physical robot geometry (`26 × 18 cm`, `14.5 cm` camera height, `64.2° × 38.9°` FOV, `-2.8°` pitch) & corridor projection |
 | `collect_bridge.py` | Pi 5 camera (`picamera2`) + USB serial bridge to the Pico |
-| `test_dijkstra_planner.py` | Self-contained 19-test planner + controller verification suite |
+| `test_dijkstra_planner.py` | Self-contained 34-test planner + controller verification suite |
 | `models/v5/` | Local backup copy of `robot_lab_v5` ONNX encoder (`encoder_heads.onnx`, `encoder_meta.json`, unmodified) |
-| `models/seg_final/` | Legacy segmentation model from Hriday's branch (retained for reference; superseded by `models/v5/`) |
+| `models/seg_final/` | Legacy segmentation model retained for reference |

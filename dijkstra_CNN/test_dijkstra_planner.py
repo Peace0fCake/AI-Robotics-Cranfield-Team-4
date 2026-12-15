@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for dijkstra_planner.py (no camera, robot or trained model needed).
-
-The planner's input is the floor/obstacle network's output: P(obstacle) for every pixel of the
-raw camera view. Here we make those maps by hand (0 = floor, 1 = obstacle) and check that the
-planner corrects them and plans sensible paths for the 29 x 20 cm safety box.
-
-Run:  python3 -m pytest -q test_dijkstra_planner.py
-"""
+"""Unit tests for dijkstra_planner.py and avoid_bridge.py (no hardware needed)."""
 import heapq
 import math
 
@@ -152,12 +145,12 @@ def test_v5_wall_close_is_blocked():
 
 
 def test_v5_center_card_bypasses_without_false_block():
-    """A card dead-center at 50 cm with open floor to the sides must route around it (>=120 cm),
-    not return blocked at 20-25 cm due to detour cost penalty."""
+    """A card dead-center at 50 cm from bumper (64 cm from lens) with open floor to the sides must
+    route around it (>=120 cm), not return blocked due to detour cost penalty."""
     head = _v5_open(2.0)
-    head[4:6, 0] = 0.95       # center 2 bins blocked at 50 cm
+    head[4:6, 0] = 0.95       # center 2 bins blocked at 50 cm from bumper (64 cm from lens)
     head[4:6, 2] = 0.90
-    head[4:6, 4] = 0.50
+    head[4:6, 4] = 0.64
     pl = DijkstraPlanner(DijkstraConfig(inflate_cm=14.5, memory=0.0))
     res, _, _, _ = pl.plan_from_v5(head)
     assert not res.blocked
@@ -173,13 +166,14 @@ def test_v5_center_card_bypasses_without_false_block():
 
 
 def test_v5_sonar_only_injects_close_blind_zone():
-    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=14.5, memory=0.0))
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=11.5, memory=0.0))
     res_far, _, _, _ = pl.plan_from_v5(_v5_open(2.0), sonar=(40.0, 0.0))
     assert res_far.sonar_occ.sum() == 0
     res_mid, _, _, _ = pl.plan_from_v5(_v5_open(2.0), sonar=(30.0, 0.0))
-    assert res_mid.sonar_occ.sum() > 0           # bridges 25..36 cm camera floor blind-zone handoff
-    res_near, _, _, _ = pl.plan_from_v5(_v5_open(2.0), sonar=(20.0, 0.0))
+    assert res_mid.sonar_occ.sum() == 0          # >= 27 cm left to camera so sonar never seals side gaps
+    res_near, _, _, _ = pl.plan_from_v5(_v5_open(2.0), sonar=(25.0, 0.0))
     assert res_near.sonar_occ.sum() > 0
+    assert not res_near.blocked                  # compact sonar blob still leaves open side floor reachable!
 
 
 def test_v5_side_hysteresis_prevents_flip():
@@ -229,6 +223,26 @@ def test_v5_drives_through_passable_gap_between_two_obstacles():
     assert not res.blocked
     assert res.max_depth_cm >= 120.0
     assert abs(res.steer_deg) < 10.0
+
+
+def test_v5_floor_dip_cleared_by_open_sonar_but_real_card_never_erased():
+    """A false floor_m dip (seam / black exit tape) with p_present=0 and open sonar (150 cm)
+    must NOT create a fake wall, whereas a real detected obstacle card (p_present=0.95) is
+    NEVER relaxed by open sonar."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, min_gap_cm=24.0, memory=0.0))
+    # 1) False floor_m dip with no detected obstacle card + open sonar 150 cm -> stays open!
+    head_dip = _v5_open(0.30)               # floor_m = 30 cm everywhere, p_present = 0
+    res_open, _, _, front = pl.plan_from_v5(head_dip, sonar=(150.0, 0.0))
+    assert not res_open.blocked
+    assert res_open.max_depth_cm >= 80.0
+    assert front >= 90.0
+    # 2) Real CNN obstacle card across center with open sonar 150 cm -> card stays solid red!
+    head_card = _v5_open(2.0)
+    head_card[3:7, 0] = 0.95
+    head_card[3:7, 4] = 0.45
+    res_card, _, _, front_card = pl.plan_from_v5(head_card, sonar=(150.0, 0.0))
+    assert front_card <= 35.0
+    assert res_card.raw_occ.sum() > 0
 
 
 def test_v5_blocks_too_narrow_gap_between_two_obstacles():
@@ -295,9 +309,12 @@ def test_controller_brakes_and_aborts_turn_on_close_block():
     _, _, _, i2 = c.step(vb, (None, 0), 10.1)
     assert i2["state"] == "CHECK"
 
-    # 2) TURN aborts immediately on v5 blocked even when sonar returns None (missed echo)
+    # 2) TURN ignores a transient v5 block when +-30 deg turn sonar confirms open space (> 40 cm),
+    #    but aborts immediately when sonar is None (missed echo)
     c2 = ab.Controller(a, can_look=True)
     c2.state, c2.state_until, c2.side = "TURN", 20.0, -1
+    _, _, _, i_open = c2.step(vb, (80.0, -30), 14.9)
+    assert i_open["state"] == "TURN"
     c2.step(vb, (None, -30), 15.0)
     _, _, _, i3 = c2.step(vb, (None, -30), 15.1)
     assert i3["state"] == "REVERSE"
@@ -314,13 +331,306 @@ def test_controller_brakes_and_aborts_turn_on_close_block():
     _, _, _, i_son = c3.step(vo, (19.0, 0), 20.6)
     assert i_son["state"] == "CHECK"
 
-    # 5) TURN -> SETTLE -> CHECK/REVERSE (never lunges into DRIVE) if still blocked after turn
+    # 5) CHECK picks right (28 cm) over left (20 cm) instead of falling back to camera into a 20 cm wall
+    c_chk = ab.Controller(a, can_look=True)
+    c_chk.cam_side = 1
+    c_chk.state, c_chk.state_until = "CHECK", 30.5
+    c_chk.check = [[45, [20.0]], [-45, [28.0]]]
+    c_chk.check_i = 1
+    c_chk.step(vb, (28.0, -45), 30.6)
+    assert c_chk.side == -1 and c_chk.state == "REVERSE"
+
+    # 6) TURN -> SETTLE -> CHECK/REVERSE (never lunges into DRIVE) if still blocked after turn
     c4 = ab.Controller(a, can_look=True)
     c4.state, c4.state_until, c4.side = "TURN", 20.0, -1
     c4.step(vo, (None, -30), 20.1)
     assert c4.state == "SETTLE"
     _, _, _, i6 = c4.step(vb, (None, 0), 20.5)
     assert i6["state"] in ("CHECK", "REVERSE")
+
+
+def test_raw_size_restored_320x180():
+    from path_planner import draw_v5_on_frame
+
+    dp = DijkstraPlanner()
+    head = _v5_open(1.6)
+    head[5, 0], head[5, 1], head[5, 4] = 0.90, 0.90, 0.70
+    res, free_32, side_bg, _ = dp.plan_from_v5(head, sonar=(120.0, 0))
+    sv = np.zeros((180, 320, 3), np.uint8)
+    draw_v5_on_frame(sv, head)
+    dp.fp.draw(sv, 100)
+    dp.draw_path(sv, res)
+    assert sv.shape == (180, 320, 3) and int(sv.sum()) > 0
+    try:
+        import avoid_bridge as ab
+        import collect_bridge as cb
+    except ImportError:
+        return
+    assert cb.RAW_SIZE == (320, 180)
+    vis = {"seg_view": sv, "free": free_32, "v5_ms": 2.6}
+    info = {"state": "STANDBY", "plan": res, "side_bg": side_bg, "look": 0, "left": 0.8, "centre": 0.8, "right": 0.8}
+    out = ab.draw(np.zeros((240, 320, 3), np.uint8), vis, 0, 0, info, (120.0, 0), 15.0)
+    assert out.shape[0] >= 360 and 860 <= out.shape[1] <= 1150
+
+
+def test_v5_goal_commitment_and_fast_attack_smoothing():
+    """Noisy +-20 cm far-floor flicker must NOT flip the committed yellow path left/right,
+    while a sudden close obstacle card must still be detected immediately on frame 1."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.4))
+    # Center obstacle with left opening initially deeper -> commits LEFT
+    base = _v5_open(1.5)
+    base[4:6, 0], base[4:6, 4] = 0.95, 0.60
+    h0 = base.copy()
+    h0[:4, 5] = 1.75
+    r0, _, _, _ = pl.plan_from_v5(h0)
+    assert not r0.blocked and r0.steer_deg > 5.0 and r0.goal is not None
+    committed_col = r0.goal[1]
+
+    # Alternate +-20 cm noisy flicker favoring the opposite side slightly -> stays locked LEFT!
+    for k in range(6):
+        hk = base.copy()
+        if k % 2 == 0:
+            hk[:4, 5] = 1.45
+            hk[6:, 5] = 1.65
+        else:
+            hk[:4, 5] = 1.65
+            hk[6:, 5] = 1.45
+        rk, _, _, _ = pl.plan_from_v5(hk)
+        assert not rk.blocked
+        assert rk.steer_deg > 0.0
+        assert abs(rk.goal[1] - committed_col) <= 5
+
+    # Sudden close card right ahead (50 cm from lens) -> fast-attack catches it on frame 1!
+    h_close = _v5_open(1.7)
+    h_close[3:7, 0] = 0.95
+    h_close[3:7, 4] = 0.50
+    _, _, _, front_cm = pl.plan_from_v5(h_close)
+    assert front_cm <= 55.0
+
+    # When the committed left corridor becomes blocked, planner decisively switches RIGHT
+    h_switch = _v5_open(1.8)
+    h_switch[:6, 0], h_switch[:6, 4] = 0.95, 0.45
+    rs, _, _, _ = pl.plan_from_v5(h_switch)
+    assert not rs.blocked and rs.steer_deg < -5.0
+
+
+def _tape_frame(pl, z_box_cm=50.0, x0_frac=0.0, x1_frac=1.0, thick=4):
+    """320x180 raw view: bright white arena floor + one flat black tape band at z_box_cm ahead of the bumper."""
+    W, H = pl.raw_w, pl.raw_h
+    img = np.full((H, W, 3), 205, np.uint8)
+    img[:70] = (150, 170, 185)                       # background above the floor area
+    _, v = pl.fp.project(0.0, z_box_cm + pl.fp.front, W, H)
+    v = int(round(v))
+    img[v - thick // 2: v - thick // 2 + thick, int(x0_frac * W): int(x1_frac * W)] = (20, 20, 20)
+    return img
+
+
+def _v5_tape_head(z_box_cm=50.0):
+    """v5 reads the black tape as 'white floor ends here' (floor_m dip), no obstacle card present."""
+    head = _v5_open(2.0)
+    head[:, 5] = (z_box_cm + 14.0) / 100.0
+    return head
+
+
+def test_v5_black_exit_tape_becomes_goal_and_is_crossable():
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    frame, head = _tape_frame(pl, 70.0), _v5_tape_head(70.0)
+    # Without the camera frame v5's false wall at the tape blocks the way forward
+    plain, _, _, _ = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0)).plan_from_v5(head)
+    assert plain.goal_type != "black_line"
+    pl.plan_from_v5(head, frame_bgr=frame)                 # frame 1: seen (needs 2 to confirm)
+    res, _, _, _ = pl.plan_from_v5(head, frame_bgr=frame)  # frame 2: confirmed
+    assert res.black_line_detected and res.black_grid.sum() > 0
+    assert res.goal_type == "black_line" and not res.blocked
+    goal_z = (pl.cfg.rows - 1 - res.goal[0]) * pl.cfg.cell_cm
+    assert 55.0 <= goal_z <= 85.0
+    assert abs(res.steer_deg) < 8.0                        # tape straight ahead -> drive straight at it
+    # the tape cells themselves are not walls any more (v5 floor lifted past the tape)
+    assert res.inflated_occ[res.goal] == 0
+
+
+def test_v5_card_with_black_line_is_not_exit():
+    """Black stripe inside bins where the CNN sees an obstacle card must never become the exit goal."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    frame = _tape_frame(pl, 70.0)
+    head = _v5_tape_head(70.0)
+    head[:, 0], head[:, 4] = 0.95, 0.84                    # obstacle cards detected across the view
+    for _ in range(3):
+        res, _, _, _ = pl.plan_from_v5(head, frame_bgr=frame)
+    assert res.goal_type != "black_line" and res.black_grid.sum() == 0
+
+
+def test_v5_black_line_with_sonar_echo_is_not_exit():
+    """A black line where the forward sonar echoes at the line's distance is a standing object, not tape."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    frame = _tape_frame(pl, 70.0, 0.36, 0.64)              # centre-only black line inside the sonar beam
+    head = _v5_tape_head(70.0)
+    for _ in range(3):
+        res, _, _, _ = pl.plan_from_v5(head, sonar=(72.0, 0), frame_bgr=frame)
+    assert res.goal_type != "black_line"
+    # ...but the same flat tape with the echo coming from far behind it IS the exit
+    pl2 = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    for _ in range(2):
+        res2, _, _, _ = pl2.plan_from_v5(head, sonar=(150.0, 0), frame_bgr=frame)
+    assert res2.goal_type == "black_line"
+
+
+def test_v5_exit_tape_remembered_in_blind_zone():
+    """Once confirmed, the tape stays the goal (dead-reckoned) after it drops below the camera view,
+    so the car keeps driving onto it instead of stopping at v5's fake wall."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    frame, head = _tape_frame(pl, 62.0), _v5_tape_head(62.0)
+    pl.plan_from_v5(head, frame_bgr=frame)
+    pl.plan_from_v5(head, frame_bgr=frame)
+    blank = np.full_like(frame, 205)
+    near_wall = _v5_open(2.0)
+    near_wall[:, 5] = (25.0 + 14.0) / 100.0                # v5 now sees "floor ends" right at the tape
+    for _ in range(8):                                     # drive ~45 cm forward, tape leaves the view
+        res, _, _, _ = pl.plan_from_v5(near_wall, motion=(36, 0, 0.21), frame_bgr=blank)
+        assert res.goal_type == "black_line" and not res.blocked
+        assert abs(res.steer_deg) < 8.0
+
+
+def test_v5_goal_tracks_car_motion():
+    """The committed goal moves with the car (dead reckoning): driving forward brings it closer
+    instead of re-picking a new goal every frame."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    head = _v5_open(1.5)
+    head[4:6, 0], head[4:6, 4] = 0.95, 0.60
+    head[:4, 5] = 1.75                                     # left opening deeper -> commits left
+    r0, _, _, _ = pl.plan_from_v5(head)
+    assert r0.steer_deg > 5.0
+    z0 = pl._goal_xy[1]
+    # Next frame: opposite side now looks a bit deeper (camera view shifted while turning)
+    head2 = _v5_open(1.5)
+    head2[4:6, 0], head2[4:6, 4] = 0.95, 0.55
+    head2[6:, 5] = 1.75
+    r1, _, _, _ = pl.plan_from_v5(head2, motion=(36, 10, 0.2))
+    assert r1.steer_deg > 0.0                              # still committed left
+    assert pl._goal_xy[1] <= z0 + 1e-3                     # same floor spot, now closer
+
+
+def test_v5_thin_far_exit_tape_detected():
+    """A realistic 5 cm black tape at ~100 cm projects to only ~1.5-2 px tall in 320x180 and must still be caught."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    frame = _tape_frame(pl, z_box_cm=100.0, x0_frac=0.15, x1_frac=0.85, thick=2)
+    head = _v5_tape_head(100.0)
+    pl.plan_from_v5(head, frame_bgr=frame)
+    res, _, _, _ = pl.plan_from_v5(head, frame_bgr=frame)
+    assert res.black_line_detected and res.goal_type == "black_line" and not res.blocked
+
+
+def test_v5_close_exit_tape_never_skips_interior_bins():
+    """Discrete 5 cm tape points close to the bumper (z=10 cm) must lift all contiguous interior v5 bins
+    so no skipped center bin can reseal the exit right before the IR sensors cross."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.0))
+    pl._exit_xy = np.array([[-20.0, 10.0], [-10.0, 10.0], [0.0, 10.0], [10.0, 10.0], [20.0, 10.0]], np.float32)
+    tape, floor_min, _ = pl._exit_grids(10, 64.2, 14.0)
+    assert tape.sum() > 0
+    assert np.all(floor_min >= 44.0)                       # every bin across the close tape lifted, none skipped!
+    # Even if v5 sees a fake floor_m wall at 15 cm right at the tape, the exit path stays open
+    near_dip = _v5_open(0.25)
+    res, _, _, _ = pl.plan_from_v5(near_dip, motion=(36, 0, 0.05))
+    assert res.goal_type == "black_line" and not res.blocked
+
+
+def test_v5_turn_adaptive_smoothing_clears_ghost_walls_fast():
+    """During a sharp turn (22 deg), an obstacle rotating out of a bin clears much faster than while straight."""
+    obs = _v5_open(1.8)
+    obs[4:6, 0], obs[4:6, 4] = 0.95, 0.55
+    open_h = _v5_open(1.8)
+    pl_str = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.4))
+    pl_trn = DijkstraPlanner(DijkstraConfig(inflate_cm=12.0, memory=0.4))
+    pl_str.plan_from_v5(obs)
+    pl_trn.plan_from_v5(obs)
+    pl_str.plan_from_v5(open_h, motion=(36, 0.0, 0.07))
+    pl_trn.plan_from_v5(open_h, motion=(36, 22.0, 0.07))
+    # After 1 frame of sharp turning, the old obstacle probability drops below threshold (< 0.50)
+    assert pl_trn._v5_smooth[4, 0] < 0.35
+    assert pl_trn._v5_smooth[4, 0] < pl_str._v5_smooth[4, 0] - 0.25
+
+
+def test_v5_narrow_dark_shadow_rejected_wide_tape_accepted():
+    """Narrow dark obstacle bases/shadows (< 55 px wide) must NOT hijack the planner as black_line,
+    while a genuinely wide horizontal black exit tape (>= 55 px) with open sonar IS accepted."""
+    pl = DijkstraPlanner(DijkstraConfig(inflate_cm=10.5, memory=0.0))
+    # 1) Narrow 32 px dark strip (e.g. shadow or card base) -> rejected!
+    narrow = _tape_frame(pl, z_box_cm=70.0, x0_frac=0.45, x1_frac=0.55, thick=4)
+    head = _v5_tape_head(70.0)
+    for _ in range(3):
+        rn, _, _, _ = pl.plan_from_v5(head, sonar=(150.0, 0.0), frame_bgr=narrow)
+    assert rn.goal_type != "black_line"
+    # 2) Wide black exit tape (200 px) with open sonar -> accepted!
+    wide = _tape_frame(pl, z_box_cm=70.0, x0_frac=0.18, x1_frac=0.82, thick=4)
+    pl2 = DijkstraPlanner(DijkstraConfig(inflate_cm=10.5, memory=0.0))
+    pl2.plan_from_v5(head, sonar=(150.0, 0.0), frame_bgr=wide)
+    rw, _, _, _ = pl2.plan_from_v5(head, sonar=(150.0, 0.0), frame_bgr=wide)
+    assert rw.black_line_detected and rw.goal_type == "black_line" and not rw.blocked
+
+
+def test_v5_three_obstacles_routes_through_passable_gap():
+    """Three obstacles ahead with a ~28 cm passable gap (plus 0.30 edge-bin bleed beside cards)
+    must route cleanly through the gap instead of sealing it shut and reversing."""
+    pl = DijkstraPlanner(DijkstraConfig(memory=0.0))        # defaults: inflate=10.5, min_gap=21.0
+    head = _v5_open(1.8)
+    head[0:2, 0], head[0:2, 4] = 0.90, 0.68                 # left obstacle
+    head[2, 0], head[2, 4] = 0.30, 0.68                     # edge bleed (ignored by thresh_adj=0.40)
+    head[5:7, 0], head[5:7, 4] = 0.90, 0.68                 # middle obstacle (bins 2..4 = ~26 cm gap!)
+    head[4, 0], head[4, 4] = 0.30, 0.68                     # edge bleed
+    head[8:10, 0], head[8:10, 4] = 0.90, 0.68               # right obstacle
+    res, _, _, _ = pl.plan_from_v5(head, thresh_adj=0.40)
+    assert not res.blocked
+    assert res.max_depth_cm >= 100.0
+    assert res.steer_deg > 0.0                              # threads cleanly through the left-center gap!
+
+
+def test_v5_commit_hold_prevents_flip_after_brief_pinch():
+    """A brief 1-frame pinch must NOT wipe _commit_side and flip steering to the opposite side."""
+    pl = DijkstraPlanner(DijkstraConfig(memory=0.0))
+    h_left = _v5_open(1.5)
+    h_left[4:6, 0], h_left[4:6, 4] = 0.95, 0.60
+    h_left[:4, 5] = 1.80
+    r0, _, _, _ = pl.plan_from_v5(h_left)
+    assert r0.steer_deg > 8.0 and pl._commit_side == 1
+    # 1-frame pinch (blocked) -> commit_side stays held!
+    r_blk, _, _, _ = pl.plan_from_v5(_v5_open(0.20))
+    assert r_blk.blocked and pl._commit_side == 1
+    # Next frame opens slightly deeper on right (+15 cm), commit hold keeps LEFT instead of flipping!
+    h_sym = _v5_open(1.5)
+    h_sym[4:6, 0], h_sym[4:6, 4] = 0.95, 0.60
+    h_sym[6:, 5] = 1.65
+    r1, _, _, _ = pl.plan_from_v5(h_sym)
+    assert not r1.blocked and r1.steer_deg > 0.0
+
+
+def test_controller_exit_commit_and_turn_boost():
+    """Verify turn-boost at |steer|>=12 and exit-crossing commit (sonar-guarded) on Linux/Pi."""
+    try:
+        import avoid_bridge as ab
+    except ImportError:
+        return
+    from types import SimpleNamespace
+
+    a = ab.default_args(planner="dijkstra", start_straight_s=0.0)
+    ex_p = SimpleNamespace(blocked=False, max_depth_cm=45.0, goal_type="black_line", latency_ms=2.0,
+                           steer_deg=18.0, escape_side=1, path_clearance_cm=25.0, extra={"planner": "v5+Dijkstra"})
+    blk_p = SimpleNamespace(blocked=True, max_depth_cm=0.0, goal_type="blocked", latency_ms=2.0,
+                            steer_deg=0.0, escape_side=-1, path_clearance_cm=0.0, extra={"planner": "v5+Dijkstra"})
+    v_ex = {"free": np.full(32, 0.8), "patch_ok": True, "patch_dev": 0.0, "plan": ex_p, "side_bg": (0.7, 0.7)}
+    v_blk = {"free": np.full(32, 0.1), "patch_ok": False, "patch_dev": 2.5, "plan": blk_p, "side_bg": (0.1, 0.1)}
+
+    c = ab.Controller(a, can_look=True)
+    # 1) Steering >= 15 deg gets turn-boost (>= min_speed + turn_boost = 38%) instead of stalling
+    for k in range(4):
+        v_t, s_t, _, _ = c.step(v_ex, (80.0, 0), 10.0 + 0.1 * k)
+    assert abs(s_t) >= 15 and v_t >= a.min_speed + a.turn_boost
+    # 2) Sudden camera-only block at the white-floor edge while sonar is clear (45 cm) keeps rolling forward!
+    for k in range(4):
+        vk, _, _, ik = c.step(v_blk, (45.0, 0), 10.4 + 0.1 * k)
+        assert ik["state"] == "DRIVE" and vk > 0
+    # 3) Real close sonar obstacle (18 cm < stop_cm) STILL stops/escapes immediately even during exit commit!
+    _, _, _, i_stop = c.step(v_blk, (18.0, 0), 10.9)
+    assert i_stop["state"] == "CHECK"
 
 
 if __name__ == "__main__":

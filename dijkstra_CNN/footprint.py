@@ -1,26 +1,5 @@
 #!/usr/bin/env python3
-"""The robot's safety box, and the floor it will sweep, drawn into the RAW camera view.
-
-Robot 26 x 17 cm (length x width) + 1.5 cm safety margin on every side = 29 x 20 cm box.
-The camera sits at the centre of the robot (centre of the box) at 15 cm height, looking forward.
-Seen from above (cm, X = right, Z = forward from the camera):
-
-          Z
-          ^        corridor = the box pushed forward: everything the car will touch if it
-          |        drives straight on. Any obstacle pixel inside it = the car will hit it.
-     +----+----+   <- front of box: Z = +14.5 (13 cm bumper + 1.5 margin)
-     |    C    |   C = camera (0, 0), box X = -10 .. +10
-     +---------+   <- back of box:  Z = -14.5
-
-The Camera Module 3 (standard lens, 66 x 41 deg on the whole sensor) can't see the floor closer than
-~50 cm at this height: the car's own body hides it (bottom ~12% of the raw view) and the floor
-right in front of the bumper is below the lens's view. The sonar covers that blind zone.
-
-Check the numbers on a frame (writes <image>_footprint.png with the corridor + distance lines):
-    python3 footprint.py ~/Downloads/raw_155909.png
-    python3 footprint.py frame.png --pitch 3        # if the camera is tilted 3 deg down
-Put a card at a measured distance (e.g. 60 cm) and check it sits on the 60 cm line.
-"""
+"""Robot safety box (29 x 21 cm) and camera ground-plane projection helpers."""
 import argparse, math
 
 import cv2

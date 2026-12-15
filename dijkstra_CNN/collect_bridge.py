@@ -1,46 +1,19 @@
 #!/usr/bin/env python3
-"""Data-collecting drop-in replacement for pico_bridge.py.  Runs on the PI.
-
-Same job as pico_bridge.py (relay JSON lines laptop <-> Pico), plus while
-recording it saves, at a fixed rate:
-    <session>/color/frame_000123.jpg      colour camera frame
-    <session>/grey/frame_000123.png       same frame, greyscale (same file name)
-    <session>/labels.csv  (+ labels.xlsx) one row per frame: steering servo,
-                                          sonar servo, speed, distances, ...
-Labels are taken from the commands this bridge forwards to the Pico, so they
-are exactly what the car was told to do at the moment the frame was logged.
-
-Usage (normally started by `car_drive.py --collect` over ssh):
-    python3 -u collect_bridge.py [--out ~/car_dataset] [--fps 10] [--mock]
-Extra commands it understands (not forwarded to the Pico):
-    {"cmd": "rec", "on": true|false}     start / stop a recording segment
-"""
+"""Camera capture and Pico USB serial bridge (runs on the Pi)."""
 import argparse, csv, glob, json, os, queue, random, select, socket, sys, threading, time, tty
 
+import cv2
 import numpy as np
-
-try:                      # OpenCV is optional: Pillow (preinstalled on Raspberry Pi OS) is enough
-    import cv2
-except ImportError:
-    cv2 = None
-from PIL import Image
 
 
 def resize(frame, size):
-    if cv2 is not None:
-        return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
-    return np.asarray(Image.fromarray(frame).resize(size, Image.BILINEAR))
+    return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
 
 def save_pair(frame_bgr, color_file, grey_file, quality):
     """Save the colour JPEG and the greyscale PNG of one BGR frame."""
-    if cv2 is not None:
-        cv2.imwrite(color_file, frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
-        cv2.imwrite(grey_file, cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY))
-        return
-    img = Image.fromarray(np.ascontiguousarray(frame_bgr[:, :, ::-1]))   # BGR -> RGB
-    img.save(color_file, quality=quality)
-    img.convert("L").save(grey_file)        # ITU-R 601 luma, same formula as OpenCV
+    cv2.imwrite(color_file, frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    cv2.imwrite(grey_file, cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY))
 
 STEER_TRIM = -5           # must match TRIM in the Pico main.py
 STEER_LIMIT = 35          # |steer| limit in main.py drive()
@@ -223,13 +196,7 @@ RAW_SIZE = (320, 180)           # --raw-view: the WHOLE sensor view (16:9), only
 
 
 class FloorGrow:
-    """Floor in the RAW view by growing outward from the bumper: each pixel is compared with its
-    NEIGHBOUR (not with one fixed floor colour), so the fill follows the floor as it gets darker and
-    warmer further away, and it stops at edges (card bases, wall bottoms, box seams).
-    A fixed colour rule fails here: far floor is ~45 L darker than near floor, while the cream
-    wall is closer to the near floor than the far floor is.
-    Seeds must look like the floor seen in earlier frames (ref), so a card right in front of the
-    bumper is not flooded as floor; then grow() returns None (= unsure)."""
+    """Region-growing floor detector from the bumper in the raw view."""
 
     def __init__(self, lo=(3, 2, 2), canny=(30, 90), max_dl=30.0, max_dab=10.0, neutral=(10.0, 16.0),
                  reset_after=10, min_l=110):
@@ -337,8 +304,6 @@ class Camera:
                 pass
             self._grab = lambda: self.cam.capture_array()
         elif self.kind == "usb":
-            if cv2 is None:
-                sys.exit("USB camera needs OpenCV (python3-opencv); picamera2 not found either.")
             self.cam = cv2.VideoCapture(index)
             self.cam.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             self.cam.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
@@ -562,7 +527,7 @@ class LiveView:
         self.a = ab.default_args(**over)
         self.grower = FloorGrow() if self.floor_rows else None
         self.fp = None
-        if self.floor_rows:                       # robot safety box (29 x 20 cm) swept ahead
+        if self.floor_rows:                       # robot safety box (29 x 21 cm) swept ahead
             try:
                 from footprint import Footprint
                 self.fp = Footprint()
@@ -641,7 +606,7 @@ class LiveView:
                 fps = 0.9 * fps + 0.1 / max(1e-3, now - t_last)
                 t_last = now
                 if self.fp is not None:
-                    info["extra"] = ["Safety box 29x20 cm: " + (
+                    info["extra"] = ["Safety box 29x21 cm: " + (
                         "path clear to 100 cm" if gap is None or gap[0] is None else
                         "obstacle %.0f cm ahead of the box%s" % (gap[0], "  STOP" if gap[0] < 10 else ""))]
                 img = ab.draw(canvas, vis, snap["speed_pct"], snap["steer_cmd_deg"], info,

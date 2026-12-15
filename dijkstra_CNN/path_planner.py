@@ -1,22 +1,6 @@
 #!/usr/bin/env python3
-"""Receding-horizon local Bird's-Eye A* path planner + Pure Pursuit controller
-for the Adeept Pico car (Raspberry Pi 5 + Camera Module 3 + HC-SR04 sonar + 3x IR).
-
-Pipeline per frame:
-  1. Black-line goal detection in LAB colour space (dark, low-saturation horizontal
-     tape band filtered by contour area, width, thickness, aspect ratio, and angle).
-  2. Inverse Perspective Mapping (IPM) homography warping the camera obstacle mask,
-     floor mask, black-line mask, and FOV mask onto a top-down 40x32 local occupancy
-     grid (5 cm/cell -> 2.0 m ahead x 1.6 m wide).
-  3. Blind-spot handling via live sonar projection into near grid cells.
-  4. Circular obstacle inflation (~15 cm = 3 cells) + Euclidean distance-transform
-     proximity costmap so A* prefers smooth, centered corridors.
-  5. Exact reachability check (4-connected == 8-connected without corner-cutting),
-     hierarchical goal selection (reachable black exit line -> deepest open frontier
-     -> dead-end blocked), and 8-connected Euclidean A* search.
-  6. Pure Pursuit Ackermann steering controller mapping a ~40 cm lookahead waypoint
-     into [-35, +35] deg (+ = left, - = right).
-  7. Live top-down occupancy grid + A* trajectory rendering for the :8080 debug view.
+"""Local occupancy grid utilities, robot_lab_v5 ONNX encoder wrapper, Pure Pursuit steering,
+legacy A* planner, and :8080 radar overlay rendering.
 """
 from dataclasses import dataclass, field
 import heapq
@@ -378,10 +362,10 @@ def inject_sonar(
     if cz_cm < 0.0:
         return occ, sonar_occ
 
-    # HC-SR04 ~15 deg beam width -> lateral half-span around echo center
-    half_w_cm = min(15.0, max(6.0, float(cm) * math.tan(math.radians(7.5))))
-    if float(cm) <= stop_cm + 5.0 and abs(float(ang)) <= 20.0:
-        half_w_cm = max(half_w_cm, 15.0)
+    # Keep injected sonar compact so a single echo doesn't wall off an open side gap after inflation
+    half_w_cm = min(8.0, max(4.0, float(cm) * math.tan(math.radians(7.5))))
+    if float(cm) <= stop_cm and abs(float(ang)) <= 20.0:
+        half_w_cm = max(half_w_cm, 10.0)
     depth_cm = 10.0  # 2 cells deep behind echo surface
 
     # Perpendicular & radial unit vectors in (X, Z)
@@ -459,7 +443,6 @@ def select_goal(
     Uses 4-connected component reachability, which is mathematically identical to
     8-connected reachability with no-corner-cutting.
     """
-    rows, cols = inflated_occ.shape
     sr, sc = start_rc
 
     def _escape_side(mask: np.ndarray) -> int:
@@ -477,7 +460,7 @@ def select_goal(
     start_label = int(labels[sr, sc])
     reachable = (labels == start_label)
 
-    rr, rc = np.nonzero(reachable)
+    rr, _ = np.nonzero(reachable)
     if rr.size == 0:
         return None, "blocked", True, _escape_side(inflated_occ == 0), 0.0
 
@@ -1113,13 +1096,7 @@ def v5_narrow_gap_mask(
     min_gap_cm: float = 24.0,
     min_fov_z_cm: float = 20.0,
 ) -> Tuple[np.ndarray, float]:
-    """Compute physical width (cm) of every contiguous open gap (obstacle-to-obstacle and
-    obstacle-to-wall) at each depth row from the v5 CNN bins.
-
-    Any open stretch narrower than `min_gap_cm` (e.g. 18 cm robot + 6 cm margin = 24 cm) is marked
-    in `narrow_mask` so Dijkstra never attempts to squeeze through a physically impassable gap.
-    Also returns `widest_gap_cm` measured right at the nearest obstacle/wall plane (for :8080 HUD).
-    """
+    """Seal any contiguous open v5 bin run narrower than min_gap_cm; returns (narrow_mask, widest_gap_cm)."""
     n_bins = int(eff_cm.shape[0])
     bin_scale = 2.0 * math.tan(math.radians(float(hfov_deg) / 2.0)) / float(max(1, n_bins))
     narrow = np.zeros((rows, cols), dtype=np.uint8)
@@ -1205,20 +1182,10 @@ def v5_head_to_grid(
     min_fov_z_cm: float = 20.0,
     min_gap_cm: float = 24.0,
     thresh_adj: float = 0.25,
+    sonar: Optional[Tuple[Optional[float], Optional[float]]] = None,
+    floor_min_cm: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Tuple[float, float], float, np.ndarray, float]:
-    """Project v5 10-bin polar predictions onto the top-down occupancy grid with card shadow masking
-    and physical gap-width filtering (obstacle-to-obstacle & obstacle-to-wall vs. robot width).
-
-    Returns:
-      raw_occ:       (rows, cols) uint8 obstacles (cards + free-floor boundary walls)
-      floor_grid:    (rows, cols) uint8 observed navigable floor cells (not behind cards or too narrow)
-      fov_grid:      (rows, cols) uint8 visible horizontal camera FOV wedge (occluded behind cards)
-      free_bands_32: (32,) float32 normalized clearance profile left->right
-      side_bg:       (left_bg, right_bg) open-space fractions for INSPECT/HUD
-      front_min_cm:  closest obstacle/wall distance (cm from bumper) across centre bins
-      narrow_mask:   (rows, cols) uint8 cells closed because gap width < min_gap_cm
-      widest_gap_cm: widest clear opening (cm) beside the nearest obstacle/wall
-    """
+    """Project v5 10-bin predictions onto the occupancy grid with card shadow masking and gap filtering."""
     head = np.asarray(head, dtype=np.float32)
     n_bins = int(head.shape[0])
     vkey = (rows, cols, float(cell_cm), float(hfov_deg), n_bins, float(lens_offset_cm), float(min_fov_z_cm))
@@ -1240,6 +1207,29 @@ def v5_head_to_grid(
     pres_mask = v5_present_mask(head, thresh=thresh, thresh_adj=thresh_adj)
     dist_cm = np.clip(head[:, 4] * 100.0 - float(lens_offset_cm), 10.0, 260.0)
     floor_cm = np.clip(head[:, 5] * 100.0 - float(lens_offset_cm), 15.0, 260.0)
+
+    # Stop false floor_m dips (glare, floor seams, black exit tape) from painting fake close walls
+    # when forward sonar confirms wide-open space (>= 60 cm) AND v5 detected NO obstacle card there.
+    # Real CNN obstacles (pres_mask == True) are NEVER relaxed by sonar.
+    if sonar is not None:
+        s_cm, s_ang = sonar
+        if s_cm is not None and s_ang is not None and float(s_cm) >= 60.0 and abs(float(s_ang)) <= 20.0:
+            beam_right_deg = -float(s_ang)   # sonar +angle = left; bin angle + = right
+            safe_floor_cm = min(float(s_cm) - 15.0, 110.0)
+            for b in range(n_bins):
+                if pres_mask[b]:
+                    continue                 # real detected obstacle card: always keep solid!
+                b_deg = ((b + 0.5) / float(n_bins) - 0.5) * float(hfov_deg)
+                if abs(b_deg - beam_right_deg) <= 20.0 and floor_cm[b] < safe_floor_cm:
+                    floor_cm[b] = safe_floor_cm
+
+    # Confirmed flat black exit tape: v5 reads the tape as "end of white floor" and paints a fake wall
+    # on it. Lift the floor boundary past the tape in those bins only (real CNN cards never relaxed).
+    if floor_min_cm is not None:
+        fm = np.asarray(floor_min_cm, dtype=np.float32).reshape(-1)
+        if fm.shape[0] == n_bins:
+            upd = (~pres_mask) & (fm > floor_cm)
+            floor_cm = np.where(upd, np.minimum(fm, 260.0), floor_cm).astype(np.float32)
 
     wall_z_map = floor_cm[bin_idx]
     obs_z_map = dist_cm[bin_idx]

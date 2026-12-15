@@ -6,7 +6,6 @@ Runs completely locally with zero robot / motor movement.
 import os
 import py_compile
 import sys
-import time
 import types
 
 import cv2

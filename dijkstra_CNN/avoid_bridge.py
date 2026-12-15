@@ -1,26 +1,5 @@
 #!/usr/bin/env python3
-"""Camera obstacle avoidance (floor segmentation + sonar) for the Adeept Pico car. Runs on the PI.
-
-    python3 -u avoid_bridge.py --dry-run     # vision only, motors never move (tune first!)
-    python3 -u avoid_bridge.py               # drive
-    python3 -u avoid_bridge.py --mock        # fake camera + fake Pico (no hardware)
-
-Live debug view: open http://adeept6.local:8080 in a browser on the laptop.
-Stop: Ctrl-C (the Pico also stops by itself 400 ms after the last command).
-
-How it works
-  1. Floor model: the colour (LAB) of a patch just in front of the bumper is learned at
-     start-up (START WITH CLEAR FLOOR IN FRONT OF THE CAR) and slowly updated while the
-     sonar says the way ahead is clear.
-  2. Every frame, pixels whose colour is close to the floor model = floor, the rest = obstacle.
-  3. The image is cut into vertical bands; for each band we measure how far up the floor
-     reaches before the first obstacle ("free height", 0 = blocked at bumper, 1 = clear).
-  4. Steer toward the band with the most free floor (with a bias to go straight), slow down
-     as the centre gets blocked.
-  5. Blocked (camera or sonar < --stop-cm): reverse with the wheels turned the other way,
-     then drive forward turning toward the freer side (a 3-point turn), then carry on.
-Needs collect_bridge.py in the same folder (Pico link + camera thread are reused from it).
-"""
+"""Autonomous obstacle-avoidance controller and MJPEG debug stream for the Adeept Pico car (runs on the Pi)."""
 import argparse, json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -100,7 +79,7 @@ class FreeSpace:
     def analyse(self, bgr, may_learn, may_relearn=None):
         """Returns dict with free heights per band + the masks for the debug view."""
         a = self.a
-        h, w = bgr.shape[:2]
+        h, _ = bgr.shape[:2]
         y0 = int(h * a.roi_top)
         roi = cv2.GaussianBlur(bgr[y0:], (5, 5), 0)
         lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -234,6 +213,7 @@ class Controller:
         self.turn_plan_block = 0    # consecutive frames planner said "blocked" while turning forward
         self.ir_armed = False       # armed once car has been seen on white floor (IR=[0,0,0])
         self.ir_exit_streak = 0     # consecutive IR samples detecting the black exit tape
+        self.exit_commit_until = 0.0  # brief commit window while crossing a confirmed exit line (sonar still guards)
         self.check = None           # CHECK state: [(angle, [readings]), ...] and index
         self.cam_side = 1
         self.recover_check = False      # after a stall reverse, run a fresh sonar CHECK before turning
@@ -357,12 +337,21 @@ class Controller:
 
         if self.run_start_t is None:
             self.run_start_t = now
+        if self.state != "DRIVE":
+            self.exit_commit_until = 0.0
+        elif (plan is not None and getattr(plan, "goal_type", "") == "black_line"
+              and not plan.blocked and plan.max_depth_cm <= 70.0
+              and (near is None or near >= a.stop_cm + 13.0)):
+            self.exit_commit_until = now + 1.5
+        exit_crossing = (self.state == "DRIVE" and now < self.exit_commit_until
+                         and (near is None or near >= a.stop_cm + 13.0))
         if getattr(a, "ir_exit_stop", False) and ir is not None and len(ir) >= 3:
             ir_sum = sum(1 for b in ir[:3] if b)
+            heading_to_exit = exit_crossing or (plan is not None and getattr(plan, "goal_type", "") == "black_line")
             close_obst = (
                 (near is not None and near < a.stop_cm + 5.0)
-                or (not vis.get("patch_ok", True))
-                or (plan is not None and plan.blocked)
+                or (not heading_to_exit and not vis.get("patch_ok", True))
+                or (not heading_to_exit and plan is not None and plan.blocked)
             )
             if not self.ir_armed:
                 if ir_sum == 0:
@@ -428,7 +417,7 @@ class Controller:
                             and ((sonar_clear and (side_bg >= 0.25 or centre >= 0.35))
                                  or (near is None and side_bg >= 0.35 and centre >= 0.35)))
             self.pinched_frames = (self.pinched_frames + 1) if pinched_cand else 0
-            pinched_but_open = pinched_cand and self.pinched_frames <= 12
+            pinched_but_open = (pinched_cand and self.pinched_frames <= 12) or exit_crossing
             self.plan_block = (self.plan_block + 1) if (plan.blocked and not pinched_but_open) else 0
             close_need = getattr(a, "planner_close_block_frames", 2)
             need_frames = close_need if plan.max_depth_cm <= 25.0 else getattr(a, "planner_block_frames", 6)
@@ -535,7 +524,9 @@ class Controller:
                     dl = float(np.median(self.check[0][1])) if self.check[0][1] else None
                     dr = float(np.median(self.check[1][1])) if self.check[1][1] else None
                     dr_adj = (dr + a.right_bias * 100.0) if dr is not None else None
-                    if dl is not None and dr_adj is not None and abs(dl - dr_adj) >= a.check_diff_cm:
+                    if dl is not None and dr_adj is not None and (
+                        abs(dl - dr_adj) >= a.check_diff_cm or min(dl, dr) <= a.stop_cm
+                    ):
                         self.side, how = (1 if dl > dr_adj else -1), "sonar"
                     elif dl is not None and dl < 25.0 and dr is None:
                         self.side, how = -1, "sonar-left-blocked"
@@ -576,7 +567,10 @@ class Controller:
                 self.turn_plan_block = 0
                 self.state, self.state_until = "TURN", now + a.turn_s
         elif self.state == "TURN":
-            turn_v5_blk = (plan is not None and plan.blocked and plan.max_depth_cm <= 25.0 and not sonar_clear)
+            # During TURN the sonar aims +-30 deg into the turn; trust real open echoes (> clear_cm)
+            # so a transient floor_m flicker doesn't abort turns into wide-open corridors
+            turn_sonar_clear = (near is not None and near > a.clear_cm)
+            turn_v5_blk = (plan is not None and plan.blocked and plan.max_depth_cm <= 25.0 and not turn_sonar_clear)
             self.turn_plan_block = (self.turn_plan_block + 1) if turn_v5_blk else 0
             turn_need = getattr(a, "planner_close_block_frames", 2)
             turn_why = None
@@ -606,7 +600,7 @@ class Controller:
                 settle_why = None
                 if near is not None and near < a.stop_cm:
                     settle_why = "blocked after turn (sonar %.0fcm)" % near
-                elif plan is not None and plan.blocked and plan.max_depth_cm <= 25.0 and not sonar_clear:
+                elif plan is not None and plan.blocked and plan.max_depth_cm <= 15.0 and not sonar_clear:
                     settle_why = "blocked after turn (%s d=%.0fcm)" % (_pname(plan), plan.max_depth_cm)
                 if settle_why is not None:
                     cam_side = plan.escape_side if plan is not None else (1 if left > right + a.right_bias else -1)
@@ -637,14 +631,17 @@ class Controller:
             # Receding-horizon Dijkstra/A* + Pure Pursuit (brief corridor steer if momentarily pinched)
             drive_max = float(min(STEER_LIMIT, int(getattr(a, "drive_steer_max", 26))))
             if plan.blocked:
-                half = max(1, int(nb * a.corridor / 2))
-                padded = np.pad(free, half, mode="edge")
-                wide = np.array([padded[i:i + 2 * half + 1].min() for i in range(nb)])
-                score = wide - a.centre_bias * np.abs(x - 0.5) + a.right_bias * (x > 0.5)
-                tx = float(x[int(np.argmax(score))])
-                target = float(np.clip((0.5 - tx) * 2.0 * a.steer_gain, -1.0, 1.0) * drive_max)
-                if abs(target) < 8.0:
-                    target = plan.escape_side * min(22.0, drive_max)
+                if exit_crossing:
+                    target = 0.0                              # keep rolling straight across the white-floor exit edge
+                else:
+                    half = max(1, int(nb * a.corridor / 2))
+                    padded = np.pad(free, half, mode="edge")
+                    wide = np.array([padded[i:i + 2 * half + 1].min() for i in range(nb)])
+                    score = wide - a.centre_bias * np.abs(x - 0.5) + a.right_bias * (x > 0.5)
+                    tx = float(x[int(np.argmax(score))])
+                    target = float(np.clip((0.5 - tx) * 2.0 * a.steer_gain, -1.0, 1.0) * drive_max)
+                    if abs(target) < 8.0:
+                        target = plan.escape_side * min(22.0, drive_max)
             else:
                 target = float(np.clip(plan.steer_deg, -drive_max, drive_max))
             self.steer_f += a.steer_smooth * (target - self.steer_f)
@@ -701,7 +698,7 @@ class Controller:
             look = 0 if self.can_look else look
         if self.state != "DRIVE":
             self.steer_f = float(steer)
-        if a.turn_boost > 0 and v != 0 and abs(steer) >= 20:     # sharp turns scrub: add power
+        if a.turn_boost > 0 and v != 0 and abs(steer) >= 15:     # turned wheels scrub: add torque so turns never stall
             mag = max(abs(v), a.min_speed + a.turn_boost)
             v = mag if v > 0 else -mag
         if not self.can_look:
@@ -964,11 +961,11 @@ def build_parser():
     g.add_argument("--lens", type=float, default=2.0,
                    help="fixed focus, dioptres (1/metres): 2.0 = sharp at 0.5 m; <0 = leave autofocus on")
     g = ap.add_argument_group("speed (motor %)")
-    g.add_argument("--speed", type=int, default=36, help="cruise speed when the way is clear")
-    g.add_argument("--min-speed", type=int, default=33, help="slowest speed that still moves the car")
-    g.add_argument("--reverse-speed", type=int, default=38, help="speed while reversing / backing off")
-    g.add_argument("--turn-boost", type=int, default=6,
-                   help="extra motor %% over --min-speed during sharp turns (|steer|>=25) so full lock never stalls")
+    g.add_argument("--speed", type=int, default=35, help="cruise speed when the way is clear")
+    g.add_argument("--min-speed", type=int, default=34, help="slowest speed that still moves the car")
+    g.add_argument("--reverse-speed", type=int, default=36, help="speed while reversing / backing off")
+    g.add_argument("--turn-boost", type=int, default=4,
+                   help="extra motor %% over --min-speed during turns (|steer|>=15) so turned wheels never stall")
     g.add_argument("--start-straight-s", type=float, default=0.5,
                    help="planner mode: drive straight this long at start-up (sonar-guarded; 0 = off)")
     g.add_argument("--stall-s", type=float, default=1.2,
@@ -1015,7 +1012,7 @@ def build_parser():
     g.add_argument("--reverse-steer", type=float, default=20,
                    help="steering while reversing out (0 = straight back, 35 = full 3-point turn)")
     g.add_argument("--reverse-s", type=float, default=0.75)
-    g.add_argument("--turn-s", type=float, default=0.7)
+    g.add_argument("--turn-s", type=float, default=0.55)
     g.add_argument("--commit-s", type=float, default=8.0)
     g.add_argument("--commit-max", type=int, default=2,
                    help="max consecutive same-side escapes before forcing a fresh left/right re-check")
@@ -1048,7 +1045,7 @@ def build_parser():
     g.add_argument("--look-max", type=int, default=30, help="max sonar angle while driving")
     g.add_argument("--check-angle", type=int, default=45, help="sonar angle for the left/right check")
     g.add_argument("--check-s", type=float, default=0.6, help="time spent looking each way")
-    g.add_argument("--check-diff-cm", type=float, default=10,
+    g.add_argument("--check-diff-cm", type=float, default=5,
                    help="left/right sonar difference needed to override the camera's choice")
     g.add_argument("--settle-s", type=float, default=0.2, help="ignore pings this soon after a servo move")
     g.add_argument("--sonar-offset-cm", type=float, default=5.5,
@@ -1057,21 +1054,21 @@ def build_parser():
     g.add_argument("--planner", choices=["none", "astar", "dijkstra"], default="none",
                    help="path planner mode: 'none' keeps existing floor/CNN modes; 'astar' enables local grid A* + "
                         "Pure Pursuit on the LAB floor mask; 'dijkstra' plans with Dijkstra on the floor/obstacle "
-                        "NETWORK (--seg-model) over the whole raw camera view, with the 29x20 cm safety box")
+                        "NETWORK (--seg-model) over the whole raw camera view, with the 29x21 cm safety box")
     g.add_argument("--seg-model", default=None,
                    help="floor/obstacle network model.onnx from train_seg.py (for --planner dijkstra)")
     g.add_argument("--v5-encoder", default=None,
                    help="robot_lab_v5 model folder (encoder_heads.onnx + encoder_meta.json) to feed --planner dijkstra")
     g.add_argument("--v5-thresh", type=float, default=0.50,
                    help="obstacle probability threshold for robot_lab_v5 bins")
-    g.add_argument("--v5-thresh-adj", type=float, default=0.25,
-                   help="neighbor-bin hysteresis threshold beside a strong obstacle bin (catches split-bin cards)")
+    g.add_argument("--v5-thresh-adj", type=float, default=0.40,
+                   help="neighbor-bin hysteresis threshold beside a strong obstacle bin (avoids over-widening gaps)")
     g.add_argument("--v5-lens-offset-cm", type=float, default=14.0,
                    help="measured distance from camera lens to front bumper (cm) for v5 distance projection")
     g.add_argument("--v5-pitch-deg", type=float, default=-2.8,
                    help="camera pitch (deg, negative = tilted up) for v5 overlay lines")
-    g.add_argument("--min-gap-cm", type=float, default=24.0,
-                   help="minimum passable gap width in cm from CNN bins (18 cm robot + 3 cm/side margin)")
+    g.add_argument("--min-gap-cm", type=float, default=21.0,
+                   help="minimum passable gap width in cm from CNN bins (18 cm robot + 3 cm total clearance)")
     g.add_argument("--homography", default=None,
                    help="JSON calibration file for IPM bird's-eye grid (default: homography_default.json)")
     g.add_argument("--grid-rows", type=int, default=40, help="occupancy grid rows ahead (default 40 = 2.0 m at 5 cm/cell)")
@@ -1212,7 +1209,7 @@ def main():
             v5_enc = V5Encoder(a.v5_encoder)
             v5_enc._ensure_session()
             dcfg = DijkstraConfig(rows=a.grid_rows, cols=a.grid_cols, cell_cm=a.cell_cm,
-                                  inflate_cm=12.0, min_gap_cm=a.min_gap_cm,
+                                  inflate_cm=11.5, min_gap_cm=a.min_gap_cm,
                                   lookahead_cm=a.lookahead_cm,
                                   wheelbase_cm=a.wheelbase_cm, steer_limit=float(STEER_LIMIT),
                                   steer_gain=a.planner_steer_gain, stop_cm=a.stop_cm,
@@ -1293,9 +1290,9 @@ def main():
     while cam.read()[0] is None:
         time.sleep(0.05)
     time.sleep(1.5)                                           # let auto-exposure settle
-    if cam.kind == "picam" and a.lock_exposure:
-        # Freeze exposure + white balance. Otherwise the camera re-adjusts when a bright window,
-        # a person or a dark box enters the view, the floor changes colour and turns "red".
+    if cam.kind == "picam" and a.lock_exposure and v5_enc is None:
+        # Freeze exposure + white balance for LAB floor detection (v5 CNN uses live auto-exposure
+        # so booting near a wall/desk never washes out the bright white arena floor).
         try:
             md = cam.cam.capture_metadata()
             cam.cam.set_controls({"AeEnable": False, "AwbEnable": False,
@@ -1306,6 +1303,8 @@ def main():
             time.sleep(0.3)
         except Exception as e:
             log("could not lock exposure: %s" % e)
+    elif cam.kind == "picam" and v5_enc is not None:
+        log("auto-exposure ON (v5 CNN mode)")
     log("running%s - Ctrl-C to stop" % (
         " (DRY RUN, motors off)" if a.dry_run else (" (STANDBY - waiting for GO)" if a.wait_go else "")
     ))
@@ -1335,15 +1334,17 @@ def main():
             if v5_enc is not None:                   # Dijkstra on robot_lab_v5 10-bin CNN (whole 16:9 raw view)
                 rawf = cam.read_raw()[0]
                 rawf = frame if rawf is None else rawf
-                if standby or brain.state in ("REVERSE", "CHECK", "BACKOFF"):
+                if brain.state in ("REVERSE", "CHECK", "BACKOFF", "TURN"):
                     planner.reset_memory()
+                elif standby:
+                    planner.reset_memory(keep_commitment=True)
                 v5_head, v5_ms = v5_enc.infer_bgr(rawf)
                 dt_plan, last_plan_t = (t0 - last_plan_t if last_plan_t else 0.0), t0
                 motion = None if (a.dry_run or standby) else (last_v, last_steer, dt_plan)
                 plan_res, free_32, side_bg, front_min_cm = planner.plan_from_v5(
                     v5_head, sonar=reading, motion=motion, hfov_deg=v5_enc.hfov_deg,
                     thresh=a.v5_thresh, lens_offset_cm=a.v5_lens_offset_cm, enc_ms=v5_ms,
-                    thresh_adj=a.v5_thresh_adj,
+                    thresh_adj=a.v5_thresh_adj, frame_bgr=rawf,
                 )
                 mgray = cv2.resize(
                     cv2.cvtColor(rawf[rawf.shape[0] // 2 :], cv2.COLOR_BGR2GRAY),
@@ -1364,6 +1365,9 @@ def main():
                 }
                 if stream:
                     sv = rawf.copy()
+                    tm = planner.last_tape_mask
+                    if tm is not None and tm.shape[:2] == sv.shape[:2]:
+                        sv[tm > 0] = (255, 220, 0)             # cyan = confirmed black exit tape
                     draw_v5_on_frame(
                         sv, v5_head, fovy_deg=v5_enc.fovy_deg, cam_height_m=planner.fp.h / 100.0,
                         pitch_deg=a.v5_pitch_deg, thresh=a.v5_thresh,

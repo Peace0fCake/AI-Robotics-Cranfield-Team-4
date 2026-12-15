@@ -1,47 +1,17 @@
 #!/usr/bin/env python3
-"""Dijkstra path-planning layer on top of the floor/obstacle network (RAW camera view).
-
-Replaces the A* planner for the network pipeline. Every frame:
-
- 1. NETWORK -> BIRD'S-EYE GRID. The network's P(obstacle) map of the whole raw view is sampled into
-    a top-down grid (default 40 rows x 32 cols x 5 cm = 2.0 m ahead x 1.6 m wide) through the
-    camera model in footprint.py (measured: 14.5 cm high, 2.8 deg up, 64.2 x 38.9 deg). Row 39 = the front
-    edge of the robot's 29 x 20 cm safety box. Cells the camera can't see (the ~38 cm blind zone in
-    front of the box, outside the view) are UNKNOWN.
-
- 2. CORRECTING THE NETWORK (the network's per-pixel answers are noisy; the planner fixes the
-    mistakes that matter for driving before it trusts the map):
-      * probability smoothing over neighbouring cells (a single wrong pixel doesn't decide)
-      * hysteresis: obstacle if P > --p-hi, floor if P < --p-lo, in between = "unsure" (passable
-        but expensive, so paths prefer floor the network is sure about)
-      * speckle removal: obstacle blobs smaller than --min-blob-cells (e.g. a print on the floor,
-        a reflection) are dropped; small floor holes inside obstacles are filled
-      * visibility: floor "seen" BEHIND an obstacle along the camera ray can't really be seen -
-        it becomes unknown, so no path is planned through the far side of a card
-      * temporal smoothing: P is blended with the previous frame's grid (--memory), so one bad
-        frame can't flip the path
-      * sonar (if given): the echo is written into the near cells the camera can't see
- 3. INFLATION: obstacles grow by half the safety box width (10 cm), so the planner can treat the
-    robot as a point and every path cell keeps the whole 29 x 20 cm box clear.
- 4. DIJKSTRA: one single-source search from the box front over the 8-connected grid; step cost =
-    length x (1 + proximity cost + w_p x P(obstacle) + unknown cost). Because Dijkstra gives the
-    exact cheapest cost to EVERY reachable cell at once, the goal is chosen AFTER the search:
-    the reachable, observed floor cell that best trades progress (depth ahead) against its true
-    path cost - no guessed goal, no heuristic.
- 5. Pure Pursuit along the path -> steering angle (+ = left); "blocked" + escape side if no
-    reachable progress >= --min-frontier-cm.
-
-Pure numpy + heapq + OpenCV: runs on the Pi (a few ms per frame).
+"""Local Dijkstra path planner on a 40x32 top-down occupancy grid (5 cm/cell) with Pure Pursuit steering.
+Supports robot_lab_v5 10-bin CNN outputs and 2D floor segmentation maps, fused with close-range sonar.
 """
 import heapq, math, time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
 
 from footprint import Footprint
-from path_planner import PlanResult, PlannerConfig, inject_sonar, pure_pursuit_steer, v5_head_to_grid
+from path_planner import (PlanResult, PlannerConfig, detect_black_line, inject_sonar, pure_pursuit_steer,
+                          v5_head_to_grid, v5_present_mask)
 
 SQRT2 = math.sqrt(2.0)
 
@@ -51,8 +21,8 @@ class DijkstraConfig:
     rows: int = 40
     cols: int = 32
     cell_cm: float = 5.0
-    inflate_cm: float = 12.0          # exact Euclidean: 9.0 cm half of 18 cm robot + 3.0 cm margin per side (keeps ~30 cm gaps open)
-    min_gap_cm: float = 24.0          # minimum passable gap width from CNN bins (18 cm robot + 3 cm/side margin)
+    inflate_cm: float = 11.5          # 9.0 cm half of 18 cm robot + 2.5 cm/side margin (keeps ~28-35 cm gaps open)
+    min_gap_cm: float = 21.0          # minimum passable gap width from CNN bins (18 cm robot + 3 cm total clearance)
     soft_margin_cm: float = 20.0      # proximity cost halo outside the inflated obstacles
     prox_weight: float = 6.0          # smooth centering repulsion away from obstacle corners
     prob_weight: float = 3.0          # extra step cost per unit P(obstacle) (unsure cells cost more)
@@ -76,7 +46,13 @@ class DijkstraConfig:
     steer_gain: float = 1.25          # smooth Pure Pursuit gain (prevents full-lock +/-35 deg scrub stalls)
     stop_cm: float = 22.0
     right_bias: float = 0.0
-    side_hysteresis: float = 2.5      # score bonus for staying on the committed avoidance side (stops L<->R flips)
+    side_hysteresis: float = 6.0      # strong bonus (~45 cm swing) for staying on the committed avoidance side
+    commit_hold_frames: int = 18      # hold committed side ~1.2 s (15 fps) across brief pinches so path never flips L<->R
+    goal_hysteresis: float = 6.0      # corridor continuity bonus (~30 cm depth margin before switching openings)
+    goal_commit_margin: float = 4.0   # keep the motion-tracked previous goal unless a new one scores > this better
+    goal_commit_min_cm: float = 45.0  # ...and only while the committed goal is still this far ahead
+    exit_mem_frames: int = 60         # remember the black exit tape ~4 s (15 fps) after it leaves the camera view
+    exit_beyond_cm: float = 35.0      # floor kept open this far past the tape so inflation never reseals the exit
 
 
 class DijkstraPlanner:
@@ -91,6 +67,14 @@ class DijkstraPlanner:
         self._mem_xy = np.empty((0, 2), np.float32)   # remembered obstacles (x right, z ahead of box) cm
         self._mem_w = np.empty((0,), np.float32)
         self._commit_side = 0                         # +1 = committed left, -1 = committed right, 0 = neutral
+        self._commit_frames = 0                       # frames remaining in committed-side hold
+        self._goal_xy: Optional[Tuple[float, float]] = None   # committed goal (x right, z ahead of box) cm
+        self._v5_smooth: Optional[np.ndarray] = None
+        self._exit_xy = np.empty((0, 2), np.float32)  # remembered exit tape cells (x right, z ahead of box) cm
+        self._exit_age = 0
+        self._tape_hits = 0
+        self.last_tape_mask: Optional[np.ndarray] = None
+        self._tape_cfg = PlannerConfig()
         rr = np.arange(self.cfg.rows, dtype=np.float32)[:, None]
         cc = np.arange(self.cfg.cols, dtype=np.float32)[None, :]
         self._grid_z_cm = (self.cfg.rows - 1.0 - rr) * float(self.cfg.cell_cm)
@@ -98,11 +82,150 @@ class DijkstraPlanner:
         self._build_maps()
 
     # ------------------------------------------------------------------ blind-spot memory
-    def reset_memory(self):
-        """Forget remembered obstacles and side commitment (call on REVERSE / CHECK / STANDBY)."""
+    def reset_memory(self, keep_commitment: bool = False):
+        """Forget remembered blind-spot obstacles (and goal/smoothing commitment on turns/reverses)."""
         self._mem_xy = np.empty((0, 2), np.float32)
         self._mem_w = np.empty((0,), np.float32)
-        self._commit_side = 0
+        if not keep_commitment:
+            self._commit_side = 0
+            self._commit_frames = 0
+            self._goal_xy = None
+            self._v5_smooth = None
+            self._exit_xy = np.empty((0, 2), np.float32)
+            self._exit_age = 0
+            self._tape_hits = 0
+
+    def _motion_delta(self, motion):
+        """(ds forward cm, dtheta rad, + = left) driven since the last frame, or None if not moving forward."""
+        if motion is None:
+            return None
+        v_cmd, steer_deg, dt = motion
+        dt = max(0.0, min(float(dt), 0.25))
+        if v_cmd <= 0 or dt <= 0:
+            return None
+        ds = float(v_cmd) * self.cfg.speed_scale_cm_s * dt
+        dth = ds * math.tan(math.radians(float(steer_deg))) / max(5.0, self.cfg.wheelbase_cm)
+        return ds, dth
+
+    @staticmethod
+    def _move_pts(xy, ds, dth):
+        """Shift car-frame points (x right, z ahead) by the car's own forward motion + heading change."""
+        ct, st = math.cos(dth), math.sin(dth)
+        x, z = xy[:, 0], xy[:, 1] - ds
+        return np.column_stack([x * ct + z * st, -x * st + z * ct]).astype(np.float32)
+
+    def _xy_to_rc(self, x, z):
+        cfg = self.cfg
+        return (int(round(cfg.rows - 1 - z / cfg.cell_cm)), int(round(x / cfg.cell_cm + cfg.cols / 2.0 - 0.5)))
+
+    def _rc_to_xy(self, r, c):
+        cfg = self.cfg
+        return ((c - cfg.cols / 2.0 + 0.5) * cfg.cell_cm, (cfg.rows - 1.0 - r) * cfg.cell_cm)
+
+    # ------------------------------------------------------------------ black exit tape (v5 mode)
+    def detect_exit_tape(self, bgr, head, thresh=0.50, thresh_adj=0.25, hfov_deg=64.2, sonar=None):
+        """Detect flat black exit tape on the floor, rejecting v5 obstacle bins and sonar-echoing objects."""
+        W, H = self.raw_w, self.raw_h
+        empty = (np.zeros((H, W), np.uint8), np.empty((0, 2), np.float32))
+        if bgr is None or bgr.ndim != 3:
+            return empty
+        img = bgr if (bgr.shape[1], bgr.shape[0]) == (W, H) else cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA)
+        y0, y1 = int(round(H * 0.5)), int(round(self.fp.car_top * H)) - 2
+        roi = img[y0:y1]
+        rh = roi.shape[0]
+        if rh < 8:
+            return empty
+        # 3x vertical nearest upsample so thin far-away tape (1.5-2.5 px at 80-120 cm) survives 3x3 opening
+        up_s = 3
+        up = cv2.resize(roi, (W, rh * up_s), interpolation=cv2.INTER_NEAREST)
+        lab = cv2.cvtColor(up, cv2.COLOR_BGR2LAB).astype(np.float32)
+        L = lab[:, :, 0]
+        chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
+        floor_l = float(np.percentile(L[-12 * up_s:, W // 6: 5 * W // 6], 75))
+        if floor_l < 110.0:                    # bumper area isn't bright arena floor -> unsure, no exit
+            return empty
+        floor_mask = ((L >= floor_l - 45.0) & (chroma <= 18.0)).astype(np.uint8)
+        m_up, _ = detect_black_line(lab, (floor_l, 128.0, 128.0), floor_mask, self._tape_cfg)
+        m = m_up.reshape(rh, up_s, W).max(axis=1).astype(np.uint8)
+        head = np.asarray(head, dtype=np.float32)
+        n_bins = int(head.shape[0])
+        pres = v5_present_mask(head, thresh=thresh, thresh_adj=thresh_adj)
+        if pres.any():
+            col_bin = np.minimum((np.arange(W) * n_bins) // W, n_bins - 1)
+            m[:, pres[col_bin]] = 0
+        # Require a genuinely wide horizontal black exit tape (>= 55 px span) so narrow shadows /
+        # dark obstacle bases never hijack Dijkstra away from real gaps
+        if int(m.any(axis=0).sum()) < 55:
+            return empty
+        ys, xs = np.nonzero(m)
+        if ys.size < 30:
+            return empty
+        fx, fy = self.fp._f(W, H)
+        ang = np.arctan2(ys + y0 + 0.5 - H / 2.0, fy) + self.fp.pitch
+        okv = ang > 0.02
+        zc = np.where(okv, self.fp.h / np.tan(np.maximum(ang, 0.02)), 1e4)
+        x = (xs + 0.5 - W / 2.0) / fx * zc
+        z = zc - self.fp.front
+        keep = okv & (z >= 0.0) & (z <= self.cfg.rows * self.cfg.cell_cm)
+        if sonar is not None:
+            s_cm, s_ang = sonar
+            if s_cm is not None and s_ang is not None and abs(float(s_ang)) <= 25.0:
+                deg_r = np.degrees(np.arctan2(x, zc))
+                in_beam = np.abs(deg_r - (-float(s_ang))) <= 18.0
+                # Standing walls/boxes/cards echo at or before z; flat exit tape echoes far past z
+                keep &= ~(in_beam & (float(s_cm) <= z + 20.0))
+                if abs(float(s_ang)) <= 20.0 and float(s_cm) < 45.0:
+                    keep &= (z < float(s_cm) - 10.0)
+        if int(keep.sum()) < 30:
+            return empty
+        drop = ~keep
+        if drop.any():
+            m[ys[drop], xs[drop]] = 0
+        if int(m.any(axis=0).sum()) < 55:
+            return empty
+        mask = np.zeros((H, W), np.uint8)
+        mask[y0:y0 + rh] = m
+        ri = np.rint(self.cfg.rows - 1 - z[keep] / self.cfg.cell_cm).astype(np.int32)
+        ci = np.rint(x[keep] / self.cfg.cell_cm + self.cfg.cols / 2.0 - 0.5).astype(np.int32)
+        ok = (ri >= 0) & (ri < self.cfg.rows) & (ci >= 0) & (ci < self.cfg.cols)
+        cells = np.unique(np.column_stack([ri[ok], ci[ok]]), axis=0)
+        pts = np.array([self._rc_to_xy(int(r), int(c)) for r, c in cells], np.float32).reshape(-1, 2)
+        return mask, pts
+
+    def _exit_grids(self, n_bins, hfov_deg, lens_offset_cm):
+        """Remembered tape -> (tape cells grid, per-bin v5 floor lift cm, blind-zone memory clear mask)."""
+        cfg = self.cfg
+        rows, cols = cfg.rows, cfg.cols
+        tape = np.zeros((rows, cols), np.uint8)
+        floor_min = np.zeros(n_bins, np.float32)
+        if not len(self._exit_xy):
+            return tape, floor_min, tape.copy()
+        tan_h = math.tan(math.radians(hfov_deg / 2.0))
+        u_vals = []
+        max_lift = 0.0
+        for x, z in self._exit_xy:
+            r, c = self._xy_to_rc(float(x), float(z))
+            if 0 <= r < rows and 0 <= c < cols:
+                tape[r, c] = 1
+            lift = max(0.0, float(z)) + cfg.exit_beyond_cm
+            u = 0.5 + (float(x) / max(1.0, float(z) + lens_offset_cm)) / (2.0 * tan_h)
+            u_vals.append(u)
+            max_lift = max(max_lift, lift)
+            if 0.0 <= u < 1.0:
+                b = min(n_bins - 1, int(u * n_bins))
+                floor_min[b] = max(floor_min[b], lift)
+        # Fill the contiguous bin span so discrete 5 cm tape points never skip a center bin when close (<20 cm)
+        if u_vals and max(u_vals) > 0.0 and min(u_vals) < 1.0:
+            b_lo = max(0, min(n_bins - 1, int(math.floor(min(u_vals) * n_bins))))
+            b_hi = max(0, min(n_bins - 1, int(math.floor(max(u_vals) * n_bins))))
+            floor_min[b_lo : b_hi + 1] = np.maximum(floor_min[b_lo : b_hi + 1], max_lift)
+        tape = cv2.dilate(tape, np.ones((1, 3), np.uint8))
+        beyond = max(1, int(round(cfg.exit_beyond_cm / cfg.cell_cm)))
+        zone = tape.copy()
+        for k in range(1, beyond + 1):
+            zone[:-k] |= tape[k:]                  # farther rows (smaller row index) past the tape
+        zone[1:] |= tape[:-1]
+        return tape, floor_min, zone
 
     def _update_memory(self, occ, floor, sonar, motion, fov=None):
         """Obstacles the camera saw stay on the grid (moved by dead reckoning) after they drop below
@@ -333,12 +456,28 @@ class DijkstraPlanner:
     # ------------------------------------------------------------------ full plan
     def _plan_grid(self, g, occ, floor, unsure, seen, sonar=None, motion=None,
                    sonar_max_cm=75.0, blind_cm=None, unknown_cost=None,
-                   planner_name="Dijkstra", z_origin_cm=None, t0=None, extra_blocked=None):
+                   planner_name="Dijkstra", z_origin_cm=None, t0=None, extra_blocked=None,
+                   black_grid=None, mem_clear=None):
         t0 = time.perf_counter() if t0 is None else t0
         cfg = self.cfg
         rows, cols = cfg.rows, cfg.cols
         start = (rows - 1, cols // 2)
         mem_occ = self._update_memory(occ, floor, sonar, motion, fov=seen)
+        if mem_clear is not None and np.any(mem_clear):
+            mem_occ = (mem_occ & (1 - (mem_clear > 0).astype(np.uint8))).astype(np.uint8)
+        # Path commitment: carry the previous goal along with the car's own motion (dead reckoning),
+        # so "the same spot on the floor" stays the same goal while the camera view shifts and turns.
+        md = self._motion_delta(motion)
+        if md is not None and self._goal_xy is not None:
+            gx, gz = self._move_pts(np.array([self._goal_xy], np.float32), md[0], md[1])[0]
+            self._goal_xy = (float(gx), float(gz))
+        prev_rc = None
+        if self._goal_xy is not None:
+            pr, pc = self._xy_to_rc(*self._goal_xy)
+            if 0 <= pr < rows and 0 <= pc < cols and self._goal_xy[1] >= 0.0:
+                prev_rc = (pr, pc)
+            else:
+                self._goal_xy = None
         occ_s, sonar_occ = inject_sonar(occ | mem_occ, sonar, rows, cols, cfg.cell_cm, cfg.stop_cm, sonar_max_cm)
         infl, clear, cost = self.costmap(occ_s, g, seen, blind_cm=blind_cm, unknown_cost=unknown_cost)
         if extra_blocked is not None and np.any(extra_blocked):
@@ -358,7 +497,27 @@ class DijkstraPlanner:
 
         cand = reach & (floor > 0)
         goal, path, blocked, depth_cm = None, [], True, 0.0
-        if cand.any():
+        goal_type = "frontier"
+        kept_goal = False
+        black = np.zeros_like(occ) if black_grid is None else (black_grid > 0).astype(np.uint8)
+        reach_black = reach & (black > 0)
+        if reach_black.any():
+            # Priority 1: the black exit tape (drive onto it and over it; IR then stops the car)
+            br, bc = np.nonzero(reach_black)
+            bscore = (0.4 * np.minimum(clear[br, bc], 8.0) - 0.25 * np.abs(bc - start[1])
+                      - 0.05 * (start[0] - br).astype(np.float32))
+            if prev_rc is not None:
+                bscore = bscore + 3.0 * np.exp(-((br - prev_rc[0]) ** 2 + (bc - prev_rc[1]) ** 2) / 8.0)
+            i = int(np.argmax(bscore))
+            goal = (int(br[i]), int(bc[i]))
+            goal_type = "black_line"
+            path = self.backtrack(parent, goal)
+            if len(path) < 2:                      # tape right at the bumper: keep rolling straight over it
+                nxt = (start[0] - 1, start[1])
+                path = [start, nxt] if not infl[nxt] else [start]
+            blocked = len(path) < 2
+            depth_cm = max(float(cfg.cell_cm), float(start[0] - goal[0]) * cfg.cell_cm)
+        elif cand.any():
             rr_all, cc_all = np.nonzero(cand)
             depth_all_cm = (start[0] - rr_all).astype(np.float32) * float(cfg.cell_cm)
             depth_cm = float(depth_all_cm.max())
@@ -375,7 +534,21 @@ class DijkstraPlanner:
                     same = (cc < start[1]) if self._commit_side > 0 else (cc > start[1])
                     opp = (cc > start[1]) if self._commit_side > 0 else (cc < start[1])
                     score = score + cfg.side_hysteresis * same.astype(np.float32) - 0.5 * cfg.side_hysteresis * opp.astype(np.float32)
+                if prev_rc is not None and cfg.goal_hysteresis > 0.0:
+                    gr, gc = prev_rc
+                    # Stay committed to the same corridor/opening (tight lateral lock, forgiving along depth)
+                    d2 = ((rr - gr) * 0.45) ** 2 + (cc - gc) ** 2
+                    score = score + cfg.goal_hysteresis * np.exp(-d2 / 20.0).astype(np.float32)
                 i = int(np.argmax(score))
+                if prev_rc is not None and cfg.goal_commit_margin > 0.0:
+                    # Keep the motion-tracked goal itself while it is still reachable & far enough ahead,
+                    # unless a different goal is clearly better (stops the yellow path re-picking every frame)
+                    dp = (rr - prev_rc[0]) ** 2 + (cc - prev_rc[1]) ** 2
+                    j = int(np.argmin(dp))
+                    if (dp[j] <= 4 and float(start[0] - rr[j]) * cfg.cell_cm >= cfg.goal_commit_min_cm
+                            and float(score[i] - score[j]) <= cfg.goal_commit_margin):
+                        i = j
+                        kept_goal = True
                 goal = (int(rr[i]), int(cc[i]))
                 depth_cm = float(start[0] - goal[0]) * cfg.cell_cm
                 path = self.backtrack(parent, goal)
@@ -384,21 +557,32 @@ class DijkstraPlanner:
                              wheelbase_cm=cfg.wheelbase_cm, steer_limit=cfg.steer_limit, steer_gain=cfg.steer_gain)
         if blocked:
             steer, bearing, wp, clr_cm = 0.0, 0.0, None, 0.0
-            self._commit_side = 0
+            self._goal_xy = None
+            if self._commit_frames > 0:
+                self._commit_frames -= 1
+            else:
+                self._commit_side = 0
         else:
             steer, bearing, wp = self._pursuit(path, start, infl, self._lookahead(infl), pcfg)
             near = path[1:min(len(path), 14)]
             clr_cm = float(min(clear[r, c] for r, c in near)) * cfg.cell_cm if near else 0.0
-            if abs(steer) >= 10.0:
+            if not kept_goal or self._goal_xy is None:
+                self._goal_xy = self._rc_to_xy(*goal)
+            if abs(steer) >= 8.0:
                 self._commit_side = 1 if steer > 0.0 else -1
-            elif abs(steer) <= 4.0:
+                self._commit_frames = int(cfg.commit_hold_frames)
+            elif self._commit_frames > 0:
+                self._commit_frames -= 1
+                if self._commit_frames == 0 and abs(steer) <= 3.0:
+                    self._commit_side = 0
+            elif abs(steer) <= 3.0:
                 self._commit_side = 0
         res = PlanResult(
-            path=path, goal=goal, goal_type="blocked" if blocked else "frontier", waypoint_rc=wp,
+            path=path, goal=goal, goal_type="blocked" if blocked else goal_type, waypoint_rc=wp,
             steer_deg=steer, bearing_deg=bearing, blocked=blocked, escape_side=escape_side(),
-            path_clearance_cm=clr_cm, max_depth_cm=depth_cm, black_line_detected=False,
+            path_clearance_cm=clr_cm, max_depth_cm=depth_cm, black_line_detected=bool(black.any()),
             latency_ms=(time.perf_counter() - t0) * 1000.0, raw_occ=occ_s, inflated_occ=infl,
-            sonar_occ=sonar_occ, floor_grid=floor, black_grid=np.zeros_like(occ), fov_grid=seen,
+            sonar_occ=sonar_occ, floor_grid=floor, black_grid=black, fov_grid=seen,
             costmap=cost)
         res.extra.update(planner=planner_name, reachable=float(reach.sum()), unsure=float(unsure.sum()),
                          memory=float(mem_occ.sum()),
@@ -414,23 +598,75 @@ class DijkstraPlanner:
         return self._plan_grid(g, occ, floor, unsure, seen, sonar=sonar, motion=motion, t0=t0)
 
     def plan_from_v5(self, v5_head, sonar=None, motion=None, hfov_deg=64.2, thresh=0.50,
-                     lens_offset_cm=14.0, enc_ms=0.0, thresh_adj=0.25):
-        """Plan with single-source Dijkstra directly on robot_lab_v5 10-bin CNN predictions."""
+                     lens_offset_cm=14.0, enc_ms=0.0, thresh_adj=0.25, frame_bgr=None):
+        """Plan with single-source Dijkstra directly on robot_lab_v5 10-bin CNN predictions.
+        frame_bgr (raw 16:9 view) enables the black exit tape goal."""
         t0 = time.perf_counter()
         cfg = self.cfg
+        h_in = np.asarray(v5_head, dtype=np.float32)
+        if cfg.memory > 0.0:
+            # Distance-aware fast-attack EMA: heavily damp noisy far-floor jitter (a_far=0.65 -> <1 cell
+            # ripple so the yellow path stays locked), while reacting immediately (85% weight on frame 1)
+            # whenever a real close obstacle appears (p>=0.5) or approaches (<85 cm card / <70 cm wall).
+            if self._v5_smooth is None or self._v5_smooth.shape != h_in.shape:
+                self._v5_smooth = h_in.copy()
+            else:
+                base_far = float(min(0.85, max(cfg.memory, 0.65)))
+                # Drop smoothing lag during sharp turns so rotating obstacles don't leave ghost walls behind
+                turn_abs = abs(float(motion[1])) if (motion is not None and float(motion[0]) > 0) else 0.0
+                turn_k = max(0.0, min(1.0, (turn_abs - 6.0) / 14.0))
+                a_far = base_far * (1.0 - turn_k) + 0.25 * turn_k
+                a_fast = 0.15
+                s = self._v5_smooth
+                w_p = np.where((h_in[:, 0] > s[:, 0]) & (h_in[:, 0] >= 0.45), a_fast, a_far)
+                s[:, 0] = w_p * s[:, 0] + (1.0 - w_p) * h_in[:, 0]
+                s[:, 1:4] = a_far * s[:, 1:4] + (1.0 - a_far) * h_in[:, 1:4]
+                w_d = np.where((h_in[:, 4] < s[:, 4]) & (h_in[:, 4] < 0.85), a_fast, a_far)
+                s[:, 4] = w_d * s[:, 4] + (1.0 - w_d) * h_in[:, 4]
+                w_f = np.where((h_in[:, 5] < s[:, 5]) & (h_in[:, 5] < 0.70), a_fast, a_far)
+                s[:, 5] = w_f * s[:, 5] + (1.0 - w_f) * h_in[:, 5]
+            h_use = self._v5_smooth.copy()
+        else:
+            h_use = h_in
+        # Black exit tape: detect (2 frames to confirm), remember it with dead reckoning ~3 s
+        md = self._motion_delta(motion)
+        if motion is not None and float(motion[0]) < 0:
+            self._exit_xy, self._exit_age, self._tape_hits = np.empty((0, 2), np.float32), 0, 0
+        elif md is not None and len(self._exit_xy):
+            self._exit_xy = self._move_pts(self._exit_xy, md[0], md[1])
+        tape_pts = np.empty((0, 2), np.float32)
+        tmask = None
+        self.last_tape_mask = None
+        if frame_bgr is not None:
+            tmask, tape_pts = self.detect_exit_tape(frame_bgr, h_use, thresh=thresh, thresh_adj=thresh_adj,
+                                                    hfov_deg=hfov_deg, sonar=sonar)
+        self._tape_hits = min(4, self._tape_hits + 1) if len(tape_pts) else max(0, self._tape_hits - 1)
+        if len(tape_pts) and self._tape_hits >= 2:
+            self._exit_xy, self._exit_age = tape_pts, 0
+            self.last_tape_mask = tmask
+        elif len(self._exit_xy):
+            self._exit_age += 1
+            if self._exit_age > cfg.exit_mem_frames:
+                self._exit_xy = np.empty((0, 2), np.float32)
+        if len(self._exit_xy):
+            zz = self._exit_xy[:, 1]
+            self._exit_xy = self._exit_xy[(zz >= -5.0) & (zz <= cfg.rows * cfg.cell_cm)]
+        tape_grid, floor_min, mem_clear = self._exit_grids(int(h_use.shape[0]), hfov_deg, lens_offset_cm)
         occ, floor, seen, free_32, side_bg, front_min_cm, narrow_mask, widest_gap_cm = v5_head_to_grid(
-            v5_head, cfg.rows, cfg.cols, cfg.cell_cm,
+            h_use, cfg.rows, cfg.cols, cfg.cell_cm,
             hfov_deg=hfov_deg, thresh=thresh, lens_offset_cm=lens_offset_cm,
-            min_gap_cm=cfg.min_gap_cm, thresh_adj=thresh_adj,
+            min_gap_cm=cfg.min_gap_cm, thresh_adj=thresh_adj, sonar=sonar,
+            floor_min_cm=floor_min if floor_min.any() else None,
         )
         g = occ.astype(np.float32)
         unsure = np.zeros_like(occ)
         res = self._plan_grid(
             g, occ, floor, unsure, seen, sonar=sonar, motion=motion,
-            sonar_max_cm=36.0, blind_cm=53.0, unknown_cost=cfg.unknown_cost,
+            sonar_max_cm=26.0, blind_cm=53.0, unknown_cost=cfg.unknown_cost,
             planner_name="v5+Dijkstra", z_origin_cm=lens_offset_cm, t0=t0,
-            extra_blocked=narrow_mask,
+            extra_blocked=narrow_mask, black_grid=tape_grid, mem_clear=mem_clear,
         )
+        res.extra["exit_age"] = float(self._exit_age) if len(self._exit_xy) else -1.0
         res.extra["enc_ms"] = float(enc_ms)
         res.extra["gap_cm"] = float(widest_gap_cm)
         return res, free_32, side_bg, front_min_cm
@@ -483,16 +719,22 @@ class DijkstraPlanner:
         h, w = img.shape[:2]
         cfg = self.cfg
         z0 = float(plan.extra.get("z_origin_cm", self.fp.front)) if getattr(plan, "extra", None) else self.fp.front
-        def _proj(r, c):
-            x = (c - cfg.cols / 2.0 + 0.5) * cfg.cell_cm
-            z = (cfg.rows - 1 - r) * cfg.cell_cm + z0
-            return self.fp.project(x, z, w, h)
-        pts = [_proj(r, c) for r, c in plan.path]
+        xz = [((c - cfg.cols / 2.0 + 0.5) * cfg.cell_cm, (cfg.rows - 1 - r) * cfg.cell_cm + z0)
+              for r, c in plan.path]
+        # Gently smooth 5 cm grid stair-steps for a clean visual curve (endpoints kept exact)
+        if len(xz) >= 3:
+            arr = np.asarray(xz, dtype=np.float32)
+            for _ in range(2):
+                arr[1:-1] = 0.25 * arr[:-2] + 0.5 * arr[1:-1] + 0.25 * arr[2:]
+            xz = [(float(x), float(z)) for x, z in arr]
+        pts = [self.fp.project(x, z, w, h) for x, z in xz]
         pts = [p for p in pts if p is not None and 0 <= p[0] < w and 0 <= p[1] < h]
         if len(pts) >= 2:
             cv2.polylines(img, [np.round(np.array(pts)).astype(np.int32)], False, color, 2, cv2.LINE_AA)
         if plan.goal is not None:
-            p = _proj(plan.goal[0], plan.goal[1])
+            r, c = plan.goal
+            p = self.fp.project((c - cfg.cols / 2.0 + 0.5) * cfg.cell_cm,
+                                (cfg.rows - 1 - r) * cfg.cell_cm + z0, w, h)
             if p is not None and 0 <= p[0] < w and 0 <= p[1] < h:
                 cv2.circle(img, (int(p[0]), int(p[1])), 4, color, -1)
         return img
