@@ -226,7 +226,7 @@ class Controller:
         self.start_logged = False
         self.prev_gray, self.prev_gray_t, self.stall_since = None, 0.0, None   # impact / stall check
 
-    def _stall(self, vis, now):
+    def _stall(self, vis, now, near=None):
         """True if the picture hasn't changed for --stall-s while driving (wheels stuck on / against
         something the camera and sonar missed) -> treat as blocked."""
         a = self.a
@@ -238,7 +238,8 @@ class Controller:
             self.prev_gray, self.prev_gray_t, self.stall_since = g, now, now
         elif now - self.prev_gray_t >= 0.25:
             diff = float(cv2.absdiff(g, self.prev_gray).mean())
-            if diff >= a.stall_diff:
+            thr = a.stall_diff * 0.6 if (near is not None and near >= 100.0) else a.stall_diff
+            if diff >= thr:
                 self.prev_gray, self.prev_gray_t, self.stall_since = g, now, now
             elif now - self.stall_since >= a.stall_s:
                 self.prev_gray, self.stall_since = None, None
@@ -399,7 +400,7 @@ class Controller:
         side_bg = max(left_bg, right_bg)
 
         why = None
-        stall_why = self._stall(vis, now)
+        stall_why = self._stall(vis, now, near=near)
         launch = self._launch(plan, near, now) if stall_why is None else None
         if stall_why:
             why = stall_why
@@ -699,7 +700,7 @@ class Controller:
             look = 0 if self.can_look else look
         if self.state != "DRIVE":
             self.steer_f = float(steer)
-        if a.turn_boost > 0 and v != 0 and abs(steer) >= 15:     # turned wheels scrub: add torque so turns never stall
+        if a.turn_boost > 0 and v != 0 and abs(steer) >= 12:     # turned wheels scrub: add torque so turns never stall
             mag = max(abs(v), a.min_speed + a.turn_boost)
             v = mag if v > 0 else -mag
         if not self.can_look:
@@ -1348,8 +1349,8 @@ def main():
                     thresh_adj=a.v5_thresh_adj, frame_bgr=rawf,
                 )
                 mgray = cv2.resize(
-                    cv2.cvtColor(rawf[rawf.shape[0] // 2 :], cv2.COLOR_BGR2GRAY),
-                    (80, 30), interpolation=cv2.INTER_AREA,
+                    cv2.cvtColor(rawf, cv2.COLOR_BGR2GRAY),
+                    (80, 45), interpolation=cv2.INTER_AREA,
                 )
                 vis = {
                     "free": free_32,

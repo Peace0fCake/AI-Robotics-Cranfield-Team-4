@@ -44,7 +44,7 @@ Both sensors share the exact same **`0 cm = front bumper`** origin.
 5. **False `floor_m` walls & crossing the black exit line:** When forward sonar confirms open space (`>= 60 cm`) with no CNN obstacle card, false `floor_m` dips on glare/seams are lifted. Wide horizontal black exit tape (`>= 55 px` span, no CNN card, open sonar) becomes the `black_line` Dijkstra goal and is remembered across the blind zone so the car drives over it until IR stops.
 
 ### B. Steering, Turning & Recovery
-1. **Steering scrub stalls:** Capped `--drive-steer-max 26`, `--turn-steer-max 22`, `--reverse-steer 20`; tuned Pure Pursuit (`--planner-steer-gain 1.25`, lookahead `26–42 cm`, `--steer-smooth 0.4`); set `--speed 35`, `--min-speed 34`, `--reverse-speed 36`, `--turn-boost 4` (`|steer| >= 15°`).
+1. **Steering scrub stalls:** Capped `--drive-steer-max 26`, `--turn-steer-max 22`, `--reverse-steer 20`; tuned Pure Pursuit (`--planner-steer-gain 1.25`, lookahead `26–42 cm`, `--steer-smooth 0.4`); set `--speed 35`, `--min-speed 34`, `--reverse-speed 36`, `--turn-boost 4` (`|steer| >= 12°`).
 2. **Wrong turns in `CHECK`:** `CHECK` records only real numeric echoes (no `300 cm` substitution for missed echoes), compares `np.median` with `--check-diff-cm 5`, and avoids any side `<= 22 cm` if the opposite side is farther.
 3. **Late sonar stops & blind `TURN`:** Raised `--stop-cm 22.0`, held sonar steady at `0°` during `DRIVE` (preventing `0.2 s` servo-settle dropouts), kept auto-exposure ON in `--v5-encoder` mode, shortened `--turn-s 0.55`, added a `0.35 s` post-`TURN` `SETTLE` pause, and enabled `2`-frame immediate braking on close blocks (`d <= 25 cm`).
 4. **False `EXIT CROSSED` stops:** Finish-line stop requires all 3 downward IR sensors (`--ir-exit-count 3`), 2 consecutive frames, `2.0 s` startup grace (`--ir-exit-grace-s 2.0`), forward `DRIVE` state, and clear sonar (`>= 27 cm`).
@@ -112,7 +112,7 @@ pkill -INT -f '[a]void_bridge.py'; pkill -INT -f '[c]ollect_bridge.py'; sleep 0.
 
 ## 5. Unit Tests
 
-All **35 unit tests** run without hardware:
+All **36 unit tests** run without hardware:
 
 ```bash
 # [Laptop] (skips Linux-only controller tests on Windows)
@@ -120,7 +120,7 @@ python test_dijkstra_planner.py
 ```
 
 ```bash
-# [Pi SSH] (runs all 35/35 planner + controller tests)
+# [Pi SSH] (runs all 36/36 planner + controller tests)
 cd /tmp/dijkstra_cnn_run && ~/venv-robot/bin/python test_dijkstra_planner.py
 ```
 
@@ -135,6 +135,6 @@ cd /tmp/dijkstra_cnn_run && ~/venv-robot/bin/python test_dijkstra_planner.py
 | `path_planner.py` | `V5Encoder` ONNX wrapper, `v5_present_mask`, `v5_narrow_gap_mask`, `v5_head_to_grid`, and `:8080` radar overlay renderer |
 | `footprint.py` | Measured physical robot geometry (`26 × 18 cm`, `14.5 cm` camera height, `64.2° × 38.9°` FOV, `-2.8°` pitch) & corridor projection |
 | `collect_bridge.py` | Pi 5 camera (`picamera2`) + USB serial bridge to the Pico |
-| `test_dijkstra_planner.py` | Self-contained 35-test planner + controller verification suite |
+| `test_dijkstra_planner.py` | Self-contained 36-test planner + controller verification suite |
 | `models/v5/` | Local backup copy of `robot_lab_v5` ONNX encoder (`encoder_heads.onnx`, `encoder_meta.json`, unmodified) |
 | `models/seg_final/` | Legacy segmentation model retained for reference |

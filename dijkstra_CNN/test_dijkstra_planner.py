@@ -668,6 +668,32 @@ def test_controller_corner_block_and_no_early_exit_commit():
     assert i2["state"] == "CHECK"
 
 
+def test_controller_open_floor_stall_threshold():
+    """Low-contrast motion (diff 1.8) in wide-open space (sonar >= 100 cm) must not false-stall,
+    while truly frozen video (diff 0.2) or close-range low diff (sonar 45 cm) still triggers stall."""
+    try:
+        import avoid_bridge as ab
+    except ImportError:
+        return
+
+    a = ab.default_args(planner="dijkstra", start_straight_s=0.0, stall_s=1.2, stall_diff=2.5)
+    g0 = np.full((45, 80), 180, np.uint8)
+    g_lo = np.full((45, 80), 182, np.uint8)                  # mean absdiff = 2.0 (> 1.5 open thr, < 2.5 close thr)
+    # 1) Open space (180 cm) with gentle change (diff=2.0) -> never false-stalls
+    c1 = ab.Controller(a, can_look=True)
+    for k in range(8):
+        g = g0 if k % 2 == 0 else g_lo
+        assert c1._stall({"motion_gray": g}, 10.0 + 0.3 * k, near=180.0) is None
+    # 2) Open space (180 cm) with truly frozen frame (diff=0) -> still detects real stall
+    c2 = ab.Controller(a, can_look=True)
+    res = [c2._stall({"motion_gray": g0}, 10.0 + 0.3 * k, near=180.0) for k in range(7)]
+    assert any(r is not None for r in res)
+    # 3) Close obstacle range (45 cm) with diff=2.0 (< 2.5) -> still detects stall
+    c3 = ab.Controller(a, can_look=True)
+    res3 = [c3._stall({"motion_gray": g0 if k == 0 else g_lo}, 10.0 + 0.3 * k, near=45.0) for k in range(7)]
+    assert any(r is not None for r in res3)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:
