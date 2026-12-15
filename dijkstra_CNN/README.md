@@ -51,67 +51,37 @@ Both sensors share the exact same **`0 cm = front bumper`** origin.
 
 ---
 
-## 3. Quick Start (Step-by-Step)
-
-Run **one step at a time** — do not paste `[Laptop]` and `[Pi SSH]` commands together.
+## 3. Quick Start
 
 ### Requirements
 - Laptop connected to the Raspberry Pi 5's Wi-Fi hotspot (`10.42.0.1`).
 - Raspberry Pi Pico flashed with `pico_main_avoid.py` and plugged into the Pi via USB.
 - Unmodified `robot_lab_v5` model on the Pi at `~/lab/models/v5/` (`encoder_heads.onnx` + `encoder_meta.json`) and `~/venv-robot/bin/python`.
 
-### Step 1 — `[Laptop]` Open a terminal inside `dijkstra_CNN/` and create the Pi folder
+### 1. `[Laptop]` Copy the files to the Pi
+Open a terminal inside `dijkstra_CNN/` and run these two commands one at a time:
 ```bash
 ssh adeept@10.42.0.1 "mkdir -p /tmp/dijkstra_cnn_run"
 ```
-*(Uses `/tmp/dijkstra_cnn_run` so `~/lab` and permanent files on the Pi are never overwritten.)*
-
-### Step 2 — `[Laptop]` Copy the files to the Pi
 ```bash
 scp avoid_bridge.py collect_bridge.py dijkstra_planner.py path_planner.py footprint.py homography_default.json test_dijkstra_planner.py adeept@10.42.0.1:/tmp/dijkstra_cnn_run/
 ```
+*(Copies into `/tmp/dijkstra_cnn_run` so `~/lab` and permanent files on the Pi are never overwritten.)*
 
-### Step 3 — `[Laptop]` Log in to the Pi
+### 2. `[Laptop]` SSH into the Pi
 ```bash
 ssh adeept@10.42.0.1
 ```
 
-### Step 4 — `[Pi SSH]` Stop any old camera script
-Only one script can use the Pi camera and port `8080` at a time:
+### 3. `[Pi SSH]` Start the robot
 ```bash
-pkill -INT -f '[a]void_bridge.py'; pkill -INT -f '[c]ollect_bridge.py'
+pkill -INT -f '[a]void_bridge.py'; pkill -INT -f '[c]ollect_bridge.py'; sleep 0.5; cd /tmp/dijkstra_cnn_run && ~/venv-robot/bin/python -u avoid_bridge.py --wait-go --planner dijkstra --v5-encoder ~/lab/models/v5
 ```
+*(Drop `--wait-go` to start driving immediately, or replace it with `--dry-run` to view with motors off.)*
 
-### Step 5 — `[Pi SSH]` Move into `/tmp/dijkstra_cnn_run`
-```bash
-cd /tmp/dijkstra_cnn_run
-```
-
-### Step 6 — `[Pi SSH]` Start `avoid_bridge.py` (pick ONE option)
-
-**Option A — `STANDBY` mode with browser `GO` button (recommended):**
-```bash
-~/venv-robot/bin/python -u avoid_bridge.py --wait-go --planner dijkstra --v5-encoder ~/lab/models/v5
-```
-
-**Option B — Start driving immediately (no `GO` button needed):**
-```bash
-~/venv-robot/bin/python -u avoid_bridge.py --planner dijkstra --v5-encoder ~/lab/models/v5
-```
-
-**Option C — Dry run (motors off, camera + Dijkstra radar only):**
-```bash
-~/venv-robot/bin/python -u avoid_bridge.py --dry-run --planner dijkstra --v5-encoder ~/lab/models/v5
-```
-
-### Step 7 — `[Browser]` View live & press `GO` (for Option A)
-1. Open **`http://10.42.0.1:8080`** (press **`F5`** if the tab was already open).
-2. Place the robot on the white arena floor.
-3. Click the green **`GO`** button to start driving.
-
-### Step 8 — `[Pi SSH]` Stop the robot
-- **Automatic stop:** When all 3 downward IR sensors cross the black exit line, the car drives straight for `1.0 s` and stops (`EXIT_DONE`).
-- **Manual stop:** Press **`Ctrl+C`** in the `[Pi SSH]` terminal (motors stop and servos center).
+### 4. `[Browser]` Start & stop
+- Open **`http://10.42.0.1:8080`** (press **`F5`** if already open), place the car on the white floor, and click **`GO`**.
+- **Stop:** the car stops automatically after all 3 downward IR sensors cross the black exit line (`EXIT_DONE`), or press **`Ctrl+C`** in `[Pi SSH]` anytime to stop immediately.
 
 ### Live `:8080` Radar Overlay
 - **Distance rings:** `50cm`, `100cm`, `150cm` (from the front bumper).
