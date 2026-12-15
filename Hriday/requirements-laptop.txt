@@ -1,0 +1,7 @@
+# Laptop side (training, analysis, driving window). The Pi uses apt packages, see README.
+numpy<2                 # OS-packaged OpenCV is built against numpy 1.x
+opencv-python<4.11      # skip if your OS already provides python3-opencv
+torch                   # CPU build is enough
+pandas
+openpyxl
+onnx==1.17.0            # newer onnx pulls numpy 2

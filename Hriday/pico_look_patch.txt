@@ -1,0 +1,14 @@
+Optional patch for the Pico main.py (pico_main_drive.py) — lets you aim the sonar
+servo WHILE driving, so sonar_servo_deg is not always 0 in the data.
+
+In the main `while True:` loop, right after the `if cmd == 'front': ... continue` block
+(and BEFORE the line `drive_stop()`), add:
+
+            if cmd == 'look':
+                a = max(-90, min(90, int(req.get('a', 0))))
+                servo.set_angle(SONAR_PIN, a)
+                send({'look': a})
+                continue
+
+Without this patch, Z/X/V get an "unknown command" reply and briefly stop the car;
+everything else still works and sonar_servo_deg stays 0 (the Pico's default).
