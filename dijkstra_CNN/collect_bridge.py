@@ -476,7 +476,24 @@ class Recorder:
         self.writer = threading.Thread(target=self._write_loop, daemon=True)
         self.writer.start()
         self.active, self.segment, self.n, self.t0 = False, 0, 0, None
+        self.marks = {"bad": 0, "good": 0}
         log("session folder: %s" % self.dir)
+
+    def mark(self, kind):
+        """Driver's reward mark (X = bad, V = good) for the moment the key was pressed, written to
+        marks.csv. For training, the 2 s of frames before a bad mark are dropped, before a good one doubled."""
+        if kind not in self.marks:
+            return None
+        path = os.path.join(self.dir, "marks.csv")
+        new = not os.path.exists(path)
+        now = time.time()
+        with open(path, "a") as f:
+            if new:
+                f.write("t_unix,t_rel_s,frame_id,segment,kind\n")
+            f.write("%.4f,%s,%d,%d,%s\n" % (now, "%.4f" % (now - self.t0) if self.t0 else "",
+                                             self.n - 1, self.segment, kind))
+        self.marks[kind] += 1
+        return self.marks[kind]
 
     def start(self):
         if not self.active:
@@ -519,7 +536,7 @@ class Recorder:
         self.q.put(None)
         self.writer.join()
         self.csv_f.close()
-        meta.update(frames=self.n, segments=self.segment, columns=COLUMNS)
+        meta.update(frames=self.n, segments=self.segment, columns=COLUMNS, marks=self.marks)
         with open(os.path.join(self.dir, "meta.json"), "w") as f:
             json.dump(meta, f, indent=2)
         try:
@@ -765,6 +782,14 @@ def main():
             try:
                 req = json.loads(line)
             except ValueError:
+                continue
+            if req.get("cmd") == "mark":                 # X / V reward marks: logged here, not sent to the Pico
+                k = req.get("kind")
+                if not rec.active:
+                    out({"mark_ignored": "not recording - press C first"})
+                else:
+                    n = rec.mark(k)
+                    out({"mark": k, "count": n, "frame": rec.n - 1})
                 continue
             if req.get("cmd") == "rec":
                 on = req.get("on", not rec.active)

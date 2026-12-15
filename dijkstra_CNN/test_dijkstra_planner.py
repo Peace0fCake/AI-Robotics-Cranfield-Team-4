@@ -247,7 +247,7 @@ def test_v5_blocks_too_narrow_gap_between_two_obstacles():
 def test_v5_neighbor_bin_hysteresis_catches_split_card():
     """A split-bin card with strong bin 4 (0.85) and weaker bin 5 (0.30) at matching distance marks both;
     an isolated 0.30 bin far from any strong bin stays clear floor."""
-    from path_planner import v5_present_mask
+    from planner_common import v5_present_mask
     head = _v5_open(2.0)
     head[4, 0], head[4, 4] = 0.85, 0.66
     head[5, 0], head[5, 4] = 0.30, 0.68      # right half of same card

@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
-"""Receding-horizon local Bird's-Eye A* path planner + Pure Pursuit controller
-for the Adeept Pico car (Raspberry Pi 5 + Camera Module 3 + HC-SR04 sonar + 3x IR).
+"""Shared pieces of the local path planning for the Adeept Pico car, used by the Dijkstra planner
+(dijkstra_planner.py) and the live view (avoid_bridge.py).
 
-Pipeline per frame:
-  1. Black-line goal detection in LAB colour space (dark, low-saturation horizontal
-     tape band filtered by contour area, width, thickness, aspect ratio, and angle).
-  2. Inverse Perspective Mapping (IPM) homography warping the camera obstacle mask,
-     floor mask, black-line mask, and FOV mask onto a top-down 40x32 local occupancy
-     grid (5 cm/cell -> 2.0 m ahead x 1.6 m wide).
-  3. Blind-spot handling via live sonar projection into near grid cells.
-  4. Circular obstacle inflation (~15 cm = 3 cells) + Euclidean distance-transform
-     proximity costmap so A* prefers smooth, centered corridors.
-  5. Exact reachability check (4-connected == 8-connected without corner-cutting),
-     hierarchical goal selection (reachable black exit line -> deepest open frontier
-     -> dead-end blocked), and 8-connected Euclidean A* search.
-  6. Pure Pursuit Ackermann steering controller mapping a ~40 cm lookahead waypoint
-     into [-35, +35] deg (+ = left, - = right).
-  7. Live top-down occupancy grid + A* trajectory rendering for the :8080 debug view.
+This file used to be path_planner.py, which also held a bird's-eye A* planner (--planner astar).
+A* needs a goal point, and the arena has none, so the team uses only Dijkstra now; the A* search,
+its costmap, goal selection, colour black-line detector and homography presets were removed. What
+is left is shared with Dijkstra:
+  * PlannerConfig / PlanResult: grid settings and the per-frame plan the controller reads
+  * inject_sonar: live sonar echoes written into the camera's blind zone
+  * pure_pursuit_steer: Ackermann steering towards a lookahead point on the path
+  * render_grid_overlay / draw_plan_on_frame: the :8080 top-down radar and the path on the image
+  * V5Encoder and v5_* helpers: robot_lab_v5's 10-bin CNN projected onto the grid (--v5-encoder)
 """
 from dataclasses import dataclass, field
-import heapq
 import json
 import math
 import os
@@ -28,46 +21,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-
-
-# Built-in fallback homography presets (Camera Module 3 IMX708, h=12 cm, tilt=0 deg)
-BUILTIN_HOMOGRAPHY = {
-    "grid": {"rows": 40, "cols": 32, "cell_cm": 5.0},
-    "default": {
-        "lens_height_cm": 12.0,
-        "tilt_deg": 0.0,
-        "frame_size_ref": [320, 240],
-        "src_norm": [
-            [0.05, 0.98],
-            [0.95, 0.98],
-            [0.95, 0.635],
-            [0.05, 0.635],
-        ],
-        "dst_cm": [
-            [-14.7, 50.2],
-            [14.7, 50.2],
-            [52.1, 178.4],
-            [-52.1, 178.4],
-        ],
-    },
-    "region": {
-        "lens_height_cm": 12.0,
-        "tilt_deg": 0.0,
-        "frame_size_ref": [320, 120],
-        "src_norm": [
-            [0.05, 0.98],
-            [0.95, 0.98],
-            [0.95, 0.20],
-            [0.05, 0.20],
-        ],
-        "dst_cm": [
-            [-18.9, 43.1],
-            [18.9, 43.1],
-            [82.9, 189.2],
-            [-82.9, 189.2],
-        ],
-    },
-}
 
 
 @dataclass
@@ -81,7 +34,7 @@ class PlannerConfig:
     inflate_cm: float = 15.0        # ~half car width (9 cm) + safety margin (6 cm) = 3 cells
     soft_margin_cm: float = 20.0    # proximity cost halo outside inflated obstacle (4 cells)
     prox_weight: float = 1.5        # max proximity penalty per step near inflated obstacles
-    unknown_cost: float = 0.35      # mild penalty outside camera FOV so A* prefers observed floor
+    unknown_cost: float = 0.35      # mild penalty outside camera FOV so the planner prefers observed floor
     blind_spot_cm: float = 45.0     # near zone in front of bumper guarded by sonar
     sonar_inject_max_cm: float = 75.0  # inject sonar into near/blind-spot cells (0..75 cm)
 
@@ -106,7 +59,7 @@ class PlannerConfig:
     right_bias: float = 0.0         # + favors right, - favors left (matches avoid_bridge)
 
     # Pure Pursuit Ackermann controller
-    lookahead_cm: float = 40.0      # target lookahead distance along A* path (35-50 cm)
+    lookahead_cm: float = 40.0      # target lookahead distance along the planned path (35-50 cm)
     wheelbase_cm: float = 15.0      # Adeept car wheelbase
     steer_limit: float = 35.0       # max servo steering angle (+ = left, - = right)
     steer_gain: float = 1.25        # proportional gain on Pure Pursuit steering angle
@@ -143,7 +96,7 @@ class PlanResult:
     extra: Dict[str, float] = field(default_factory=dict)
 
 
-# ----------------------------------------------------------------------------- coordinates
+# ----------------------------------------------------------------------------- grid & sonar
 def cm_to_grid(x_cm: float, z_cm: float, rows: int, cols: int, cell_cm: float) -> Tuple[float, float]:
     """Convert robot ground-frame (X_cm right-positive, Z_cm forward) to (col, row)."""
     col = (x_cm / cell_cm) + (cols / 2.0) - 0.5
@@ -151,204 +104,6 @@ def cm_to_grid(x_cm: float, z_cm: float, rows: int, cols: int, cell_cm: float) -
     return col, row
 
 
-def grid_to_cm(row: float, col: float, rows: int, cols: int, cell_cm: float) -> Tuple[float, float]:
-    """Convert grid (row, col) to robot ground-frame (X_cm right-positive, Z_cm forward)."""
-    x_cm = (col - (cols / 2.0) + 0.5) * cell_cm
-    z_cm = (rows - 1.0 - row) * cell_cm
-    return x_cm, z_cm
-
-
-def load_homography_config(path: Optional[str] = None, preset: str = "default") -> dict:
-    """Load homography JSON from `path`, defaulting to homography_default.json beside this module."""
-    data = None
-    candidates = []
-    if path:
-        candidates.append(os.path.expanduser(path))
-    else:
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "homography_default.json"))
-    for p in candidates:
-        if p and os.path.isfile(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                break
-            except (OSError, ValueError):
-                data = None
-    if data is None:
-        data = BUILTIN_HOMOGRAPHY
-
-    # Allow flat custom JSON with direct src_norm/src_px & dst_cm, or preset-keyed JSON
-    if "src_norm" in data or "src_px" in data:
-        entry = dict(data)
-    else:
-        entry = dict(data.get(preset) or data.get("default") or BUILTIN_HOMOGRAPHY["default"])
-    if "grid" in data and "grid" not in entry:
-        entry["grid"] = data["grid"]
-    return entry
-
-
-def compute_homography_from_region(
-    region: Sequence[float],
-    frame_w: int,
-    frame_h: int,
-    roi_y0: int,
-    rows: int,
-    cols: int,
-    cell_cm: float,
-    lens_height_cm: float = 12.0,
-    tilt_deg: float = 0.0,
-    hfov_deg: float = 66.0,
-    vfov_deg: float = 41.0,
-) -> np.ndarray:
-    """Derive IPM homography (ROI px -> grid col,row) analytically from fov_select region + pinhole model."""
-    x0, y0, x1, y1 = [float(v) for v in region]
-    tan_h = math.tan(math.radians(hfov_deg / 2.0))
-    tan_v = math.tan(math.radians(vfov_deg / 2.0))
-    tilt_rad = math.radians(tilt_deg)
-
-    def uv_to_xz(u_norm: float, v_norm: float) -> Tuple[float, float]:
-        xs = x0 + u_norm * (x1 - x0)
-        ys = y0 + v_norm * (y1 - y0)
-        # Camera ray in pinhole coords (yaw right+, pitch down+)
-        ay = math.atan((ys - 0.5) * 2.0 * tan_v) + tilt_rad
-        ay = max(math.radians(1.5), ay)
-        z_cm = lens_height_cm / math.tan(ay)
-        x_cm = ((xs - 0.5) * 2.0 * tan_h) * z_cm
-        return x_cm, z_cm
-
-    src_norm = [(0.05, 0.98), (0.95, 0.98), (0.95, 0.25), (0.05, 0.25)]
-    src_pts = np.array([[u * frame_w, v * frame_h - roi_y0] for u, v in src_norm], dtype=np.float32)
-    dst_pts = np.array(
-        [cm_to_grid(*uv_to_xz(u, v), rows, cols, cell_cm) for u, v in src_norm],
-        dtype=np.float32,
-    )
-    return cv2.getPerspectiveTransform(src_pts, dst_pts)
-
-
-def compute_roi_homography(
-    frame_w: int,
-    frame_h: int,
-    roi_y0: int,
-    entry: dict,
-    rows: int,
-    cols: int,
-    cell_cm: float,
-) -> np.ndarray:
-    """Compute 3x3 perspective transform mapping ROI pixel (x, y_roi) -> grid (col, row)."""
-    if "src_px" in entry:
-        src_full = np.array(entry["src_px"], dtype=np.float32)
-    else:
-        src_norm = np.array(entry["src_norm"], dtype=np.float32)
-        src_full = np.column_stack([src_norm[:, 0] * frame_w, src_norm[:, 1] * frame_h]).astype(np.float32)
-
-    src_roi = src_full.copy()
-    src_roi[:, 1] -= float(roi_y0)
-
-    dst_cm = np.array(entry["dst_cm"], dtype=np.float32)
-    dst_grid = np.array(
-        [cm_to_grid(float(x), float(z), rows, cols, cell_cm) for x, z in dst_cm],
-        dtype=np.float32,
-    )
-    return cv2.getPerspectiveTransform(src_roi, dst_grid)
-
-
-# ----------------------------------------------------------------------------- black-line detector
-def detect_black_line(
-    lab_roi: np.ndarray,
-    floor_mean: Optional[Sequence[float]],
-    floor_mask: Optional[np.ndarray] = None,
-    cfg: Optional[PlannerConfig] = None,
-) -> Tuple[np.ndarray, Dict[str, float]]:
-    """Detect the black tape exit line on the floor in OpenCV 8-bit LAB space.
-
-    Filters out faint white floorboard seams, warm/coloured cardboard or picture cards,
-    and vertical structures using lightness, neutral chromaticity, contour area, width,
-    thickness, aspect ratio, orientation angle, and floor-context checks.
-    """
-    cfg = cfg or PlannerConfig()
-    rh, rw = lab_roi.shape[:2]
-    L = lab_roi[:, :, 0]
-    a_c = lab_roi[:, :, 1] - 128.0
-    b_c = lab_roi[:, :, 2] - 128.0
-    chroma_sq = a_c * a_c + b_c * b_c
-
-    if floor_mean is not None:
-        l_thresh = min(cfg.black_l_max, float(floor_mean[0]) - cfg.black_l_drop)
-    else:
-        l_thresh = cfg.black_l_max
-    l_thresh = max(25.0, l_thresh)
-
-    raw_dark = ((L <= l_thresh) & (chroma_sq <= cfg.black_chroma_max * cfg.black_chroma_max)).astype(np.uint8)
-    # Remove 1-2 px noise specks and bridge small specular gaps along horizontal tape
-    k_open = np.ones((3, 3), np.uint8)
-    k_close = np.ones((3, 7), np.uint8)
-    cleaned = cv2.morphologyEx(raw_dark, cv2.MORPH_OPEN, k_open)
-    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_close)
-
-    contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    out_mask = np.zeros((rh, rw), dtype=np.uint8)
-
-    min_area = max(float(cfg.black_min_area_px), cfg.black_min_area_frac * rh * rw)
-    min_w = max(12.0, cfg.black_min_width_frac * rw)
-    max_thick = max(8.0, cfg.black_max_thickness_frac * rh)
-    has_floor = floor_mask is not None and bool(np.any(floor_mask))
-    floor_u8 = (floor_mask > 0).astype(np.uint8) if has_floor else None
-    k_ctx = np.ones((7, 7), np.uint8)
-
-    kept = 0
-    total_area = 0.0
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < min_area:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        if bw < min_w:
-            continue
-
-        rect = cv2.minAreaRect(cnt)
-        box = cv2.boxPoints(rect)
-        e0 = box[1] - box[0]
-        e1 = box[2] - box[1]
-        len0 = float(np.hypot(e0[0], e0[1]))
-        len1 = float(np.hypot(e1[0], e1[1]))
-        if len0 >= len1:
-            long_side, short_side, long_vec = len0, len1, e0
-        else:
-            long_side, short_side, long_vec = len1, len0, e1
-
-        if short_side < cfg.black_min_thickness_px or short_side > max_thick:
-            continue
-        aspect = long_side / max(short_side, 1.0)
-        if aspect < cfg.black_min_aspect:
-            continue
-
-        # Inclination angle from horizontal (0 deg = flat horizontal, 90 deg = vertical)
-        angle_deg = abs(math.degrees(math.atan2(abs(float(long_vec[1])), abs(float(long_vec[0])) + 1e-6)))
-        if angle_deg > cfg.black_max_angle_deg:
-            continue
-
-        # Floor-context verification on tight cropped bbox around the contour
-        if has_floor:
-            pad = 4
-            x0c, y0c = max(0, x - pad), max(0, y - pad)
-            x1c, y1c = min(rw, x + bw + pad), min(rh, y + bh + pad)
-            single = np.zeros((y1c - y0c, x1c - x0c), dtype=np.uint8)
-            cv2.drawContours(single, [cnt - [x0c, y0c]], -1, 1, thickness=-1)
-            ring = cv2.dilate(single, k_ctx) & (1 - single)
-            ring_px = int(ring.sum())
-            if ring_px > 0:
-                floor_frac = float((ring & floor_u8[y0c:y1c, x0c:x1c]).sum()) / ring_px
-                if floor_frac < cfg.black_floor_context_min:
-                    continue
-
-        cv2.drawContours(out_mask, [cnt], -1, 1, thickness=-1)
-        kept += 1
-        total_area += area
-
-    return out_mask, {"contours": float(kept), "area_px": total_area, "l_thresh": l_thresh}
-
-
-# ----------------------------------------------------------------------------- grid & sonar
 def inject_sonar(
     raw_occ: np.ndarray,
     sonar: Optional[Tuple[Optional[float], Optional[float]]],
@@ -404,218 +159,6 @@ def inject_sonar(
     return occ, sonar_occ
 
 
-def build_costmap(
-    raw_occ: np.ndarray,
-    fov_grid: np.ndarray,
-    cfg: PlannerConfig,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Inflate obstacles and build a smooth proximity + unknown-FOV traversal costmap."""
-    rows, cols = raw_occ.shape
-    raw_u8 = (raw_occ > 0).astype(np.uint8)
-    inf_r = max(1, int(round(cfg.inflate_cm / cfg.cell_cm)))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * inf_r + 1, 2 * inf_r + 1))
-    inflated = cv2.dilate(raw_u8, kernel)
-
-    free_u8 = (1 - inflated).astype(np.uint8)
-    max_dist = float(max(rows, cols))
-    if np.any(inflated):
-        dist_cells = cv2.distanceTransform(free_u8, cv2.DIST_L2, 3)
-        dist_cells = np.minimum(dist_cells, max_dist)
-    else:
-        dist_cells = np.full((rows, cols), max_dist, dtype=np.float32)
-
-    soft_cells = max(1.0, cfg.soft_margin_cm / cfg.cell_cm)
-    norm_d = np.clip(dist_cells / soft_cells, 0.0, 1.0)
-    costmap = cfg.prox_weight * ((1.0 - norm_d) ** 2)
-
-    # Mild penalty for cells outside camera FOV, EXCEPT the near blind-spot exit cone
-    # directly ahead of the robot bumper (guarded by sonar)
-    if cfg.unknown_cost > 0.0:
-        unknown = (fov_grid == 0)
-        blind_rows = int(round(cfg.blind_spot_cm / cfg.cell_cm))
-        start_c = cols // 2
-        half_cone = max(3, int(round(20.0 / cfg.cell_cm)))
-        r0 = max(0, rows - 1 - blind_rows)
-        c0 = max(0, start_c - half_cone)
-        c1 = min(cols, start_c + half_cone + 1)
-        unknown[r0:rows, c0:c1] = False
-        costmap = costmap + cfg.unknown_cost * unknown.astype(np.float32)
-
-    return inflated, dist_cells, costmap.astype(np.float32)
-
-
-# ----------------------------------------------------------------------------- goal & A*
-def select_goal(
-    inflated_occ: np.ndarray,
-    dist_cells: np.ndarray,
-    floor_grid: np.ndarray,
-    black_grid: np.ndarray,
-    fov_grid: np.ndarray,
-    start_rc: Tuple[int, int],
-    cfg: PlannerConfig,
-) -> Tuple[Optional[Tuple[int, int]], str, bool, int, float]:
-    """Select the optimal reachable goal cell (black exit line -> open frontier -> blocked).
-
-    Uses 4-connected component reachability, which is mathematically identical to
-    8-connected reachability with no-corner-cutting.
-    """
-    rows, cols = inflated_occ.shape
-    sr, sc = start_rc
-
-    def _escape_side(mask: np.ndarray) -> int:
-        # Compare clearance-weighted free space left vs right of centre
-        w_map = dist_cells * mask.astype(np.float32)
-        left_score = float(w_map[:, :sc].sum())
-        right_score = float(w_map[:, sc:].sum()) + cfg.right_bias * 50.0
-        return 1 if left_score >= right_score else -1
-
-    if inflated_occ[sr, sc] != 0:
-        return None, "blocked", True, _escape_side(inflated_occ == 0), 0.0
-
-    free_u8 = (inflated_occ == 0).astype(np.uint8)
-    _, labels = cv2.connectedComponents(free_u8, connectivity=4)
-    start_label = int(labels[sr, sc])
-    reachable = (labels == start_label)
-
-    rr, rc = np.nonzero(reachable)
-    if rr.size == 0:
-        return None, "blocked", True, _escape_side(inflated_occ == 0), 0.0
-
-    escape_side = _escape_side(reachable)
-
-    # Priority 1: Reachable black exit line cell (clearest, centered, closest)
-    reach_black = reachable & (black_grid > 0)
-    if np.any(reach_black):
-        br, bc = np.nonzero(reach_black)
-        clr = np.minimum(dist_cells[br, bc], 8.0)
-        centre_pen = np.abs(bc - sc) * 0.15
-        depth_pen = (sr - br) * 0.04
-        scores = clr - centre_pen - depth_pen
-        best_i = int(np.argmax(scores))
-        max_depth_cm = float(sr - int(br.min())) * cfg.cell_cm
-        return (int(br[best_i]), int(bc[best_i])), "black_line", False, escape_side, max_depth_cm
-
-    # Priority 2: Deepest open reachable frontier on OBSERVED floor inside camera FOV.
-    # Never hallucinate a frontier goal inside dark outside-FOV blind corners when the FOV is blocked.
-    cand = reachable & (floor_grid > 0) & (fov_grid > 0)
-    if not np.any(cand):
-        return None, "blocked", True, escape_side, 0.0
-
-    cr, cc = np.nonzero(cand)
-    max_depth_cm = float(sr - int(cr.min())) * cfg.cell_cm
-    if max_depth_cm < cfg.min_frontier_cm:
-        return None, "blocked", True, escape_side, max_depth_cm
-
-    depth = (sr - cr).astype(np.float32)
-    clr = np.minimum(dist_cells[cr, cc], 6.0)
-    centre_pen = np.abs(cc - sc).astype(np.float32)
-    right_term = cfg.right_bias * 6.0 * (cc > sc).astype(np.float32)
-    scores = (
-        cfg.depth_weight * depth
-        + cfg.clearance_weight * clr
-        - cfg.centre_weight * centre_pen
-        + right_term
-    )
-    best_i = int(np.argmax(scores))
-    goal_rc = (int(cr[best_i]), int(cc[best_i]))
-    goal_depth_cm = float(sr - goal_rc[0]) * cfg.cell_cm
-    if goal_depth_cm < cfg.min_frontier_cm:
-        return None, "blocked", True, escape_side, goal_depth_cm
-    return goal_rc, "frontier", False, escape_side, goal_depth_cm
-
-
-def astar_search(
-    inflated_occ: np.ndarray,
-    costmap: np.ndarray,
-    start_rc: Tuple[int, int],
-    goal_rc: Tuple[int, int],
-) -> List[Tuple[int, int]]:
-    """Fast 8-connected A* with Euclidean heuristic, 1-cell border sentinels, and no-corner-cutting."""
-    rows, cols = inflated_occ.shape
-    sr, sc = start_rc
-    gr, gc = goal_rc
-    if sr == gr and sc == gc:
-        return [(sr, sc)]
-    if inflated_occ[sr, sc] != 0 or inflated_occ[gr, gc] != 0:
-        return []
-
-    # 1-cell obstacle border removes all bounds checks from the inner expansion loop
-    p_rows, p_cols = rows + 2, cols + 2
-    stride = p_cols
-    n_nodes = p_rows * p_cols
-
-    blk_arr = np.ones((p_rows, p_cols), dtype=np.bool_)
-    blk_arr[1:-1, 1:-1] = inflated_occ != 0
-    blocked = blk_arr.ravel().tolist()
-
-    cost_arr = np.zeros((p_rows, p_cols), dtype=np.float64)
-    cost_arr[1:-1, 1:-1] = costmap
-    extra_cost = cost_arr.ravel().tolist()
-
-    # Vectorized Euclidean heuristic table over padded coordinates
-    rr = np.arange(p_rows, dtype=np.float64)[:, None] - (gr + 1)
-    cc = np.arange(p_cols, dtype=np.float64)[None, :] - (gc + 1)
-    h_flat = np.hypot(rr, cc).ravel().tolist()
-
-    start_idx = (sr + 1) * stride + (sc + 1)
-    goal_idx = (gr + 1) * stride + (gc + 1)
-
-    INF = 1e18
-    g_score = [INF] * n_nodes
-    came_from = [-1] * n_nodes
-    closed = [False] * n_nodes
-
-    SQRT2 = 1.4142135623730951
-    card_offsets = (-stride, stride, -1, 1)
-    # (diag_offset, ortho_offset_a, ortho_offset_b)
-    diag_offsets = (
-        (-stride - 1, -stride, -1),
-        (-stride + 1, -stride, 1),
-        (stride - 1, stride, -1),
-        (stride + 1, stride, 1),
-    )
-
-    g_score[start_idx] = 0.0
-    open_heap = [(h_flat[start_idx], start_idx)]
-    heappop = heapq.heappop
-    heappush = heapq.heappush
-
-    while open_heap:
-        _, cur = heappop(open_heap)
-        if closed[cur]:
-            continue
-        if cur == goal_idx:
-            path = []
-            node = cur
-            while node != -1:
-                path.append((node // stride - 1, node % stride - 1))
-                node = came_from[node]
-            path.reverse()
-            return path
-        closed[cur] = True
-        cur_g = g_score[cur]
-
-        for off in card_offsets:
-            nidx = cur + off
-            if not blocked[nidx] and not closed[nidx]:
-                ng = cur_g + 1.0 + extra_cost[nidx]
-                if ng < g_score[nidx]:
-                    g_score[nidx] = ng
-                    came_from[nidx] = cur
-                    heappush(open_heap, (ng + h_flat[nidx], nidx))
-
-        for off, oa, ob in diag_offsets:
-            nidx = cur + off
-            if not blocked[nidx] and not closed[nidx] and not blocked[cur + oa] and not blocked[cur + ob]:
-                ng = cur_g + SQRT2 + extra_cost[nidx]
-                if ng < g_score[nidx]:
-                    g_score[nidx] = ng
-                    came_from[nidx] = cur
-                    heappush(open_heap, (ng + h_flat[nidx], nidx))
-
-    return []
-
-
 # ----------------------------------------------------------------------------- Pure Pursuit
 def pure_pursuit_steer(
     path: Sequence[Tuple[int, int]],
@@ -659,173 +202,6 @@ def pure_pursuit_steer(
     steer_deg = math.degrees(delta) * cfg.steer_gain
     steer_deg = float(max(-cfg.steer_limit, min(cfg.steer_limit, steer_deg)))
     return steer_deg, math.degrees(alpha), (wp_r, wp_c)
-
-
-# ----------------------------------------------------------------------------- planner class
-class LocalAStarPlanner:
-    """Stateful receding-horizon local A* planner combining vision IPM, sonar, and Pure Pursuit."""
-
-    def __init__(self, cfg: Optional[PlannerConfig] = None, region: Optional[Sequence[float]] = None):
-        self.cfg = cfg or PlannerConfig()
-        self.region = tuple(region) if region is not None else None
-        self.homography_entry = load_homography_config(self.cfg.homography_path, self.cfg.preset)
-        self._H_cache_key = None
-        self._H_roi_to_grid: Optional[np.ndarray] = None
-
-    def _get_homography(self, frame_w: int, frame_h: int, roi_y0: int) -> np.ndarray:
-        key = (frame_w, frame_h, roi_y0)
-        if self._H_cache_key != key or self._H_roi_to_grid is None:
-            if self.region is not None and self.cfg.homography_path is None:
-                self._H_roi_to_grid = compute_homography_from_region(
-                    self.region, frame_w, frame_h, roi_y0,
-                    self.cfg.rows, self.cfg.cols, self.cfg.cell_cm,
-                )
-            else:
-                self._H_roi_to_grid = compute_roi_homography(
-                    frame_w, frame_h, roi_y0, self.homography_entry,
-                    self.cfg.rows, self.cfg.cols, self.cfg.cell_cm,
-                )
-            self._H_cache_key = key
-        return self._H_roi_to_grid
-
-    def plan_on_grid(
-        self,
-        raw_occ: np.ndarray,
-        floor_grid: Optional[np.ndarray] = None,
-        black_grid: Optional[np.ndarray] = None,
-        fov_grid: Optional[np.ndarray] = None,
-        sonar: Optional[Tuple[Optional[float], Optional[float]]] = None,
-        black_mask_roi: Optional[np.ndarray] = None,
-        H_roi_to_grid: Optional[np.ndarray] = None,
-        t_start: Optional[float] = None,
-    ) -> PlanResult:
-        """Run sonar injection, inflation, costmap, goal selection, A*, and Pure Pursuit on a grid."""
-        t0 = t_start if t_start is not None else time.perf_counter()
-        cfg = self.cfg
-        rows, cols = raw_occ.shape
-        start_rc = (rows - 1, cols // 2)
-
-        if fov_grid is None:
-            fov_grid = np.ones((rows, cols), dtype=np.uint8)
-        if floor_grid is None:
-            floor_grid = ((raw_occ == 0) & (fov_grid > 0)).astype(np.uint8)
-        if black_grid is None:
-            black_grid = np.zeros((rows, cols), dtype=np.uint8)
-
-        occ_with_sonar, sonar_occ = inject_sonar(
-            raw_occ, sonar, rows, cols, cfg.cell_cm,
-            stop_cm=cfg.stop_cm, max_inject_cm=cfg.sonar_inject_max_cm,
-        )
-        inflated, dist_cells, costmap = build_costmap(occ_with_sonar, fov_grid, cfg)
-        goal_rc, goal_type, blocked, escape_side, max_depth_cm = select_goal(
-            inflated, dist_cells, floor_grid, black_grid, fov_grid, start_rc, cfg
-        )
-
-        path: List[Tuple[int, int]] = []
-        if not blocked and goal_rc is not None:
-            path = astar_search(inflated, costmap, start_rc, goal_rc)
-            if len(path) < 2:
-                blocked = True
-                goal_type = "blocked"
-
-        if blocked:
-            steer_deg, bearing_deg, wp_rc = 0.0, 0.0, None
-            path_clr_cm = 0.0
-        else:
-            steer_deg, bearing_deg, wp_rc = pure_pursuit_steer(path, start_rc, cfg)
-            # Minimum clearance along the near portion (~60 cm / 12 cells) of the planned path
-            near_pts = path[1 : min(len(path), 14)]
-            path_clr_cm = float(min(dist_cells[r, c] for r, c in near_pts)) * cfg.cell_cm if near_pts else 0.0
-
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        black_detected = bool(np.any(black_grid > 0)) or (
-            black_mask_roi is not None and bool(np.any(black_mask_roi > 0))
-        )
-        return PlanResult(
-            path=path,
-            goal=goal_rc,
-            goal_type=goal_type,
-            waypoint_rc=wp_rc,
-            steer_deg=steer_deg,
-            bearing_deg=bearing_deg,
-            blocked=blocked,
-            escape_side=escape_side,
-            path_clearance_cm=path_clr_cm,
-            max_depth_cm=max_depth_cm,
-            black_line_detected=black_detected,
-            latency_ms=latency_ms,
-            raw_occ=occ_with_sonar,
-            inflated_occ=inflated,
-            sonar_occ=sonar_occ,
-            floor_grid=floor_grid,
-            black_grid=black_grid,
-            fov_grid=fov_grid,
-            costmap=costmap,
-            black_mask_roi=black_mask_roi,
-            H_roi_to_grid=H_roi_to_grid,
-        )
-
-    def plan_from_vision(
-        self,
-        vis: dict,
-        sonar: Optional[Tuple[Optional[float], Optional[float]]] = None,
-    ) -> PlanResult:
-        """Run full camera-ROI -> black-line -> IPM homography -> local A* -> Pure Pursuit."""
-        t0 = time.perf_counter()
-        cfg = self.cfg
-        obst_roi = vis["obst"].astype(np.uint8)
-        rh, rw = obst_roi.shape[:2]
-        y0 = int(vis["y0"])
-        frame_h = y0 + rh
-        frame_w = rw
-        floor_roi = (obst_roi == 0).astype(np.uint8)
-
-        lab_roi = vis.get("lab")
-        floor_mean = vis.get("floor_mean")
-        if lab_roi is not None:
-            black_mask_roi, bl_info = detect_black_line(lab_roi, floor_mean, floor_roi, cfg)
-        else:
-            black_mask_roi = np.zeros((rh, rw), dtype=np.uint8)
-            bl_info = {"contours": 0.0, "area_px": 0.0, "l_thresh": cfg.black_l_max}
-
-        # Exclude detected black exit tape (and its immediate Canny border) from obstacle mask
-        # so the exit tape is treated as a reachable goal rather than an obstacle wall.
-        if np.any(black_mask_roi):
-            tape_excl = cv2.dilate(black_mask_roi, np.ones((5, 5), np.uint8))
-            clean_obst = (obst_roi & (1 - tape_excl)).astype(np.uint8)
-            clean_floor = (floor_roi | black_mask_roi).astype(np.uint8)
-        else:
-            clean_obst = obst_roi
-            clean_floor = floor_roi
-
-        H = self._get_homography(frame_w, frame_h, y0)
-        dsize = (cfg.cols, cfg.rows)  # (width=cols, height=rows)
-
-        # Pack all 4 masks into one 4-channel tensor for a single C++ warpPerspective call
-        stacked = np.empty((rh, rw, 4), dtype=np.uint8)
-        stacked[:, :, 0] = 1
-        stacked[:, :, 1] = clean_obst
-        stacked[:, :, 2] = clean_floor
-        stacked[:, :, 3] = black_mask_roi
-        warped = cv2.warpPerspective(stacked, H, dsize, flags=cv2.INTER_NEAREST)
-
-        fov_grid = (warped[:, :, 0] > 0).astype(np.uint8)
-        raw_occ = (warped[:, :, 1] > 0).astype(np.uint8)
-        floor_grid = (warped[:, :, 2] > 0).astype(np.uint8)
-        black_grid = (warped[:, :, 3] > 0).astype(np.uint8)
-
-        res = self.plan_on_grid(
-            raw_occ=raw_occ,
-            floor_grid=floor_grid,
-            black_grid=black_grid,
-            fov_grid=fov_grid,
-            sonar=sonar,
-            black_mask_roi=black_mask_roi,
-            H_roi_to_grid=H,
-            t_start=t0,
-        )
-        res.extra.update(bl_info)
-        return res
 
 
 # ----------------------------------------------------------------------------- visualization
@@ -908,7 +284,7 @@ def render_grid_overlay(
             lbl = f"{dist_cm}cm" if hi else f"{dist_cm}"
             _put_pill_text(canvas, lbl, (3, ry - 3), 0.36 if hi else 0.28, (210, 218, 228), pad=2)
 
-    # Computed 8-connected A* path polyline (crisp yellow with dark outline)
+    # Planned path polyline (crisp yellow with dark outline)
     if len(plan.path) >= 2:
         pts = np.array(
             [[int((c + 0.5) * cell_px), int((r + 0.5) * cell_px)] for r, c in plan.path],
@@ -952,7 +328,7 @@ def render_grid_overlay(
 
     if hi:
         # Row 1: status pill + latency
-        _put_pill_text(panel, f"{plan.extra.get('planner', 'A*')} {mode_lbl}", (8, 16), 0.46, mode_col, bg=mode_bg, pad=3, thickness=1)
+        _put_pill_text(panel, f"{plan.extra.get('planner', 'Dijkstra')} {mode_lbl}", (8, 16), 0.46, mode_col, bg=mode_bg, pad=3, thickness=1)
         cv2.putText(
             panel, f"{plan.latency_ms:.1f}ms", (grid_w - 56, 16),
             cv2.FONT_HERSHEY_SIMPLEX, 0.42, (190, 200, 212), 1, cv2.LINE_AA,
@@ -993,7 +369,7 @@ def render_grid_overlay(
                 cv2.putText(panel, name, (x + 15, fy), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (215, 222, 232), 1, cv2.LINE_AA)
     else:
         cv2.putText(
-            panel, f"{plan.extra.get('planner', 'A*')} {mode_lbl}", (5, 13),
+            panel, f"{plan.extra.get('planner', 'Dijkstra')} {mode_lbl}", (5, 13),
             cv2.FONT_HERSHEY_SIMPLEX, 0.38, mode_col, 1, cv2.LINE_AA,
         )
         cv2.putText(
@@ -1009,7 +385,7 @@ def render_grid_overlay(
 
 
 def draw_plan_on_frame(img: np.ndarray, plan: PlanResult, roi_y0: int) -> None:
-    """In-place draw detected black-line tint and back-projected A* path on the camera image."""
+    """In-place draw detected black-line tint and back-projected planned path on the camera image."""
     h, w = img.shape[:2]
     if plan.black_mask_roi is not None and np.any(plan.black_mask_roi):
         bh, bw = plan.black_mask_roi.shape[:2]

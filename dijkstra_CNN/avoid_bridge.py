@@ -37,8 +37,8 @@ def log(msg):
 
 # ----------------------------------------------------------------------------- vision
 def _pname(plan):
-    """Planner name for labels: 'A*' (path_planner) or 'Dijkstra' (dijkstra_planner)."""
-    return plan.extra.get("planner", "A*") if getattr(plan, "extra", None) else "A*"
+    """Planner name for labels (always Dijkstra now; A* was removed)."""
+    return plan.extra.get("planner", "Dijkstra") if getattr(plan, "extra", None) else "Dijkstra"
 
 
 class FreeSpace:
@@ -238,6 +238,8 @@ class Controller:
         self.cam_side = 1
         self.recover_check = False      # after a stall reverse, run a fresh sonar CHECK before turning
         self.skip_check_reverse = False # skip extra REVERSE after CHECK when room ahead is already clear
+        self.hybrid = None              # hybrid.HybridArbiter: behaviour cloning + Dijkstra (set in main)
+        self.decision = None            # its decision for the current frame (BC | Dijkstra | final columns)
         self.check_front_cm = None      # forward sonar reading when entering CHECK
         self.pinched_frames = 0         # consecutive pinched-but-open planner grace frames (capped)
         self.start_t = None         # sonar-guarded straight launch at start-up
@@ -329,8 +331,12 @@ class Controller:
         centre = float(free[c0:c1].min())
         left, right = float(free[: nb // 2].mean()), float(free[nb // 2:].mean())
         self.bad_patch = self.bad_patch + 1 if not vis["patch_ok"] else 0
-        plan = vis.get("plan")                                # PlanResult when --planner astar
+        plan = vis.get("plan")                                # Dijkstra's PlanResult
         nn = vis.get("nn")                                    # (p_right, p_straight, p_left, p_blocked)
+        # behaviour cloning + Dijkstra (hybrid.py): Dijkstra 80 : BC 20 by default, Dijkstra alone on
+        # open floor or when the blend's heading is not clear. Blocking/stopping stays with the planner.
+        self.decision = (self.hybrid.decide(nn, plan)
+                         if (self.hybrid is not None and nn is not None and plan is not None) else None)
 
         # Black tape under the car (3 downward IR sensors, 1 = black; on unless --no-ir-exit-stop):
         # keep driving straight for --ir-exit-run-s (1 s), then stop for good
@@ -359,17 +365,17 @@ class Controller:
             self.run_start_t = now
         if getattr(a, "ir_exit_stop", False) and ir is not None and len(ir) >= 3:
             ir_sum = sum(1 for b in ir[:3] if b)
-            close_obst = (
-                (near is not None and near < a.stop_cm + 5.0)
-                or (not vis.get("patch_ok", True))
-                or (plan is not None and plan.blocked)
-            )
             if not self.ir_armed:
                 if ir_sum == 0:
                     self.ir_armed = True
                     self.ir_exit_streak = 0
-            elif self.state != "DRIVE" or close_obst or (now - self.run_start_t < getattr(a, "ir_exit_grace_s", 2.0)):
-                # Never trigger finish-line stop during REVERSE/TURN, on start tape, or when hitting a close obstacle
+            elif (self.state == "REVERSE" or (now - self.run_start_t < getattr(a, "ir_exit_grace_s", 2.0))
+                  or (near is not None and near < a.stop_cm + 5.0)):
+                # Not while reversing, in the first seconds (start tape), or with an obstacle close ahead
+                # on the sonar (grazing a card with black printed borders once stopped a run early).
+                # Removed (they hid the real line): "floor patch in front of the bumper does not look like
+                # floor" - black tape always makes it look so - and "planner blocked" - the exit can be
+                # next to a wall. Any forward state counts now, not only DRIVE.
                 self.ir_exit_streak = 0
             else:
                 if ir_sum >= getattr(a, "ir_exit_count", 2):
@@ -634,7 +640,7 @@ class Controller:
             turn_max = min(STEER_LIMIT, int(getattr(a, "turn_steer_max", 28)))
             v, steer, look = a.min_speed, self.side * turn_max, self.side * a.look_max
         elif plan is not None:
-            # Receding-horizon Dijkstra/A* + Pure Pursuit (brief corridor steer if momentarily pinched)
+            # Receding-horizon Dijkstra + Pure Pursuit (brief corridor steer if momentarily pinched)
             drive_max = float(min(STEER_LIMIT, int(getattr(a, "drive_steer_max", 26))))
             if plan.blocked:
                 half = max(1, int(nb * a.corridor / 2))
@@ -646,7 +652,9 @@ class Controller:
                 if abs(target) < 8.0:
                     target = plan.escape_side * min(22.0, drive_max)
             else:
-                target = float(np.clip(plan.steer_deg, -drive_max, drive_max))
+                d = self.decision
+                planned = d.steer if (d is not None and d.source != "blocked") else plan.steer_deg
+                target = float(np.clip(planned, -drive_max, drive_max))
             self.steer_f += a.steer_smooth * (target - self.steer_f)
             steer = int(round(np.clip(self.steer_f, -drive_max, drive_max)))
             if plan.blocked and self.plan_block > 0:
@@ -707,13 +715,15 @@ class Controller:
         if not self.can_look:
             look = 0
         src = None
-        if plan is not None:
+        if self.decision is not None:
+            src = "%s | %s" % (self.decision.columns(), self.hybrid.summary())   # BC | Dijkstra | final
+        elif plan is not None:
             src = "%s %s %.1fms d=%.0fcm" % (_pname(plan), plan.goal_type, plan.latency_ms, plan.max_depth_cm)
         elif nn is not None:
             src = "net L%.2f S%.2f R%.2f blk%.2f" % (nn[2], nn[1], nn[0], nn[3])
         return v, steer, look, {"centre": centre, "left": left, "right": right,
                                 "state": self.state, "why": why,
-                                "src": src, "nn": nn, "plan": plan, "ir": ir,
+                                "src": src, "nn": nn, "plan": plan, "ir": ir, "hybrid": self.decision,
                                 "side_bg": (left_bg, right_bg)}
 
 
@@ -834,7 +844,7 @@ def draw(frame, vis, v, steer, info, sonar, fps):
         tint[obst == 1] = (0, 0, 200)
         img[y0:] = cv2.addWeighted(roi, 0.6, tint, 0.4, 0)
         if plan is not None:
-            from path_planner import draw_plan_on_frame
+            from planner_common import draw_plan_on_frame
             draw_plan_on_frame(img, plan, y0)
         else:
             rh = h - y0
@@ -844,7 +854,7 @@ def draw(frame, vis, v, steer, info, sonar, fps):
         py0, px0, px1 = vis["patch"]
         cv2.rectangle(img, (px0, y0 + py0), (px1, h - 2), (255, 255, 0) if vis["patch_ok"] else (0, 0, 255), 1)
 
-    # Upscale 2x before drawing HUD text & A* radar so :8080 renders at crisp 1:1 native resolution
+    # Upscale 2x before drawing HUD text & planner radar so :8080 renders at crisp 1:1 native resolution
     scale = 2 if (plan is not None and w <= 400) else 1
     if scale > 1:
         img = cv2.resize(img, (w * scale, h * scale), interpolation=cv2.INTER_LINEAR)
@@ -856,7 +866,9 @@ def draw(frame, vis, v, steer, info, sonar, fps):
     tip = (int(w / 2 + alen * np.cos(ang)), int(h - 10 * scale - alen * np.sin(ang)))
     cv2.arrowedLine(img, (w // 2, h - 10 * scale), tip, (255, 0, 255), 2 + scale, cv2.LINE_AA, tipLength=0.3)
     # Plain-English 3-line HUD banner
-    if plan is not None:
+    if info.get("hybrid") is not None:
+        line2 = info["hybrid"].columns()          # BC <dir> | Dijkstra <dir> | final <dir> (who steered)
+    elif plan is not None:
         g_lbl = {"blocked": "Blocked", "frontier": "Frontier", "black_line": "Exit Line"}.get(
             plan.goal_type, plan.goal_type.title()
         )
@@ -921,7 +933,7 @@ def draw(frame, vis, v, steer, info, sonar, fps):
             cv2.rectangle(panel, (8, y + 13), (8 + int(104 * val), y + 21), col, -1)
         img = np.hstack([img, panel])
     if plan is not None:
-        from path_planner import render_grid_overlay
+        from planner_common import render_grid_overlay
         cpx = 10 if img.shape[0] >= 440 else (8 if scale > 1 else 5)
         grid_panel = render_grid_overlay(plan, target_height=img.shape[0], cell_px=cpx, ir=info.get("ir"), active_steer=steer)
         if grid_panel.shape[0] > img.shape[0]:
@@ -945,6 +957,11 @@ def build_parser():
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     g = ap.add_argument_group("run")
     g.add_argument("--dry-run", action="store_true", help="never move the motors")
+    g.add_argument("--record", default=None, metavar="DIR",
+                   help="self-learning runs: record every frame the car drives (whole raw view, same session format "
+                        "as car_drive_collect.py) plus decisions.csv (BC / Dijkstra / final / who steered) into "
+                        "DIR/session_<time>; press V (good move) or X (bad move) on the :8080 page to mark the "
+                        "last 2 s for reward-weighted retraining (reward_scoring.py + train.py --reward)")
     g.add_argument("--wait-go", action="store_true",
                    help="open :8080 live view in STANDBY (motors off) until GO is clicked or /api/go is called")
     g.add_argument("--dry-run-steer", action=argparse.BooleanOptionalAction, default=False,
@@ -952,7 +969,8 @@ def build_parser():
     g.add_argument("--mock", action="store_true", help="fake Pico + fake camera")
     g.add_argument("--port", type=int, default=8080, help="debug web view port (0 = off)")
     g.add_argument("--hz", type=float, default=15, help="control loop rate")
-    g.add_argument("--ping-hz", type=float, default=10, help="sonar pings per second")
+    g.add_argument("--ping-hz", type=float, default=15,
+                   help="sonar pings per second (each reply also carries the IR sensors, so this is the IR rate)")
     g.add_argument("--width", type=int, default=320)
     g.add_argument("--height", type=int, default=240)
     g.add_argument("--lock-exposure", action=argparse.BooleanOptionalAction, default=True,
@@ -964,8 +982,8 @@ def build_parser():
     g.add_argument("--lens", type=float, default=2.0,
                    help="fixed focus, dioptres (1/metres): 2.0 = sharp at 0.5 m; <0 = leave autofocus on")
     g = ap.add_argument_group("speed (motor %)")
-    g.add_argument("--speed", type=int, default=36, help="cruise speed when the way is clear")
-    g.add_argument("--min-speed", type=int, default=33, help="slowest speed that still moves the car")
+    g.add_argument("--speed", type=int, default=30, help="cruise speed when the way is clear (30%% power)")
+    g.add_argument("--min-speed", type=int, default=30, help="slowest speed that still moves the car")
     g.add_argument("--reverse-speed", type=int, default=38, help="speed while reversing / backing off")
     g.add_argument("--turn-boost", type=int, default=6,
                    help="extra motor %% over --min-speed during sharp turns (|steer|>=25) so full lock never stalls")
@@ -1053,11 +1071,26 @@ def build_parser():
     g.add_argument("--settle-s", type=float, default=0.2, help="ignore pings this soon after a servo move")
     g.add_argument("--sonar-offset-cm", type=float, default=5.5,
                    help="measured distance from ultrasonic sonar face to front bumper (cm)")
-    g = ap.add_argument_group("A* local path planner (--planner astar)")
-    g.add_argument("--planner", choices=["none", "astar", "dijkstra"], default="none",
-                   help="path planner mode: 'none' keeps existing floor/CNN modes; 'astar' enables local grid A* + "
-                        "Pure Pursuit on the LAB floor mask; 'dijkstra' plans with Dijkstra on the floor/obstacle "
-                        "NETWORK (--seg-model) over the whole raw camera view, with the 29x20 cm safety box")
+    g = ap.add_argument_group("Dijkstra path planner (--planner dijkstra, the default)")
+    g.add_argument("--fusion", choices=("gate", "check", "blend"), default="gate",
+                   help="behaviour cloning + Dijkstra (--planner dijkstra + --model <BC model.onnx>): check = BC decides; if Dijkstra finds BC's direction safe (reachable floor that way and BC's heading clear) BC steers, otherwise Dijkstra's own path takes over (fallback); blend = "
+                        "Dijkstra --dijkstra-weight : BC the rest, Dijkstra alone on open floor or when the blended "
+                        "heading is not clear; gate = BC picks the direction, Dijkstra vetoes (hybrid.py)")
+    g.add_argument("--match", choices=("safe", "direction"), default="safe",
+                   help="check: when BC's decision counts as matching Dijkstra. safe = Dijkstra finds BC's "
+                        "direction collision-free; direction = also the same right/straight/left as Dijkstra")
+    g.add_argument("--dijkstra-weight", type=float, default=0.75,
+                   help="blend: Dijkstra's share of the steering (0.75 = Dijkstra 75 : BC 25)")
+    g.add_argument("--free-space-frac", type=float, default=0.5,
+                   help="blend: Dijkstra steers alone when at least this share of the cone 1 m ahead "
+                        "(+/-30 deg) is seen free floor and the path reaches 60 cm (> 1 = off)")
+    g.add_argument("--hybrid-align-deg", type=float, default=15.0,
+                   help="gate: BC's own angle is used when reachable floor lies within this many degrees of its heading")
+    g.add_argument("--planner", choices=["dijkstra", "none"], default="dijkstra",
+                   help="path planner: 'dijkstra' (default) plans with Dijkstra on the floor/obstacle NETWORK "
+                        "(--seg-model) or the v5 CNN (--v5-encoder), with the 29x20 cm safety box; 'none' keeps the "
+                        "older floor/CNN modes without a planner. (The A* planner was removed: it needs a goal "
+                        "point, and the arena has none.)")
     g.add_argument("--seg-model", default=None,
                    help="floor/obstacle network model.onnx from train_seg.py (for --planner dijkstra)")
     g.add_argument("--v5-encoder", default=None,
@@ -1068,16 +1101,13 @@ def build_parser():
                    help="neighbor-bin hysteresis threshold beside a strong obstacle bin (catches split-bin cards)")
     g.add_argument("--v5-lens-offset-cm", type=float, default=14.0,
                    help="measured distance from camera lens to front bumper (cm) for v5 distance projection")
-    g.add_argument("--v5-pitch-deg", type=float, default=-2.8,
+    g.add_argument("--v5-pitch-deg", type=float, default=0.0,
                    help="camera pitch (deg, negative = tilted up) for v5 overlay lines")
     g.add_argument("--min-gap-cm", type=float, default=24.0,
                    help="minimum passable gap width in cm from CNN bins (18 cm robot + 3 cm/side margin)")
-    g.add_argument("--homography", default=None,
-                   help="JSON calibration file for IPM bird's-eye grid (default: homography_default.json)")
     g.add_argument("--grid-rows", type=int, default=40, help="occupancy grid rows ahead (default 40 = 2.0 m at 5 cm/cell)")
     g.add_argument("--grid-cols", type=int, default=32, help="occupancy grid cols wide (default 32 = 1.6 m at 5 cm/cell)")
     g.add_argument("--cell-cm", type=float, default=5.0, help="occupancy grid resolution in cm/cell")
-    g.add_argument("--inflate-cm", type=float, default=15.0, help="obstacle inflation radius in cm (half car width + margin)")
     g.add_argument("--lookahead-cm", type=float, default=30.0, help="nominal Pure Pursuit lookahead distance (cm)")
     g.add_argument("--wheelbase-cm", type=float, default=15.0, help="car wheelbase for Pure Pursuit steering (cm)")
     g.add_argument("--planner-steer-gain", type=float, default=1.25, help="steering gain applied to Pure Pursuit angle")
@@ -1087,17 +1117,16 @@ def build_parser():
                    help="fast consecutive blocked frames when planner depth <= 25 cm (stops rolling into close obstacles)")
     g.add_argument("--turn-settle-s", type=float, default=0.35,
                    help="brief post-TURN stop (s) to take a blur-free camera frame + centered sonar ping before driving")
-    g.add_argument("--black-l-max", type=float, default=95.0, help="max LAB L (0..255) for black exit tape detection")
-    g.add_argument("--black-chroma-max", type=float, default=20.0, help="max LAB chroma for neutral black exit tape")
     g.add_argument("--ir-exit-stop", action=argparse.BooleanOptionalAction, default=True,
                    help="when the downward IR sensors see black: drive straight --ir-exit-run-s more, then stop "
                         "(default on; --no-ir-exit-stop to turn off)")
     g.add_argument("--ir-exit-run-s", type=float, default=1.0,
                    help="seconds to keep driving straight after the IR sensors see black, before stopping")
-    g.add_argument("--ir-exit-count", type=int, default=3,
+    g.add_argument("--ir-exit-count", type=int, default=2,
                    help="number of IR sensors (1..3) required to detect black tape for --ir-exit-stop")
-    g.add_argument("--ir-exit-frames", type=int, default=2,
-                   help="consecutive IR readings required before latching EXIT_DONE")
+    g.add_argument("--ir-exit-frames", type=int, default=1,
+                   help="control steps in a row that must see the black reading (tape passes under the car in "
+                        "about 0.1 s, i.e. one or two IR readings, so 1)")
     g.add_argument("--ir-exit-grace-s", type=float, default=2.0,
                    help="seconds after startup before IR exit detection can trigger (works from both start and center)")
     return ap
@@ -1208,7 +1237,7 @@ def main():
     if a.planner == "dijkstra":
         from dijkstra_planner import DijkstraConfig, DijkstraPlanner
         if a.v5_encoder:
-            from path_planner import V5Encoder, draw_v5_on_frame
+            from planner_common import V5Encoder, draw_v5_on_frame
             v5_enc = V5Encoder(a.v5_encoder)
             v5_enc._ensure_session()
             dcfg = DijkstraConfig(rows=a.grid_rows, cols=a.grid_cols, cell_cm=a.cell_cm,
@@ -1239,29 +1268,23 @@ def main():
             log("Dijkstra planner ON: network %s (%dx%d raw view) -> %dx%d grid (%.0f cm/cell), safety box %.0fx%.0f cm, "
                 "inflate %.1f cm" % (seg_path, seg_size[0], seg_size[1], dcfg.rows, dcfg.cols, dcfg.cell_cm,
                                      planner.fp.box_len, planner.fp.box_wid, dcfg.inflate_cm))
-    elif a.planner == "astar":
-        from path_planner import LocalAStarPlanner, PlannerConfig
-        pcfg = PlannerConfig(
-            rows=a.grid_rows,
-            cols=a.grid_cols,
-            cell_cm=a.cell_cm,
-            inflate_cm=a.inflate_cm,
-            lookahead_cm=a.lookahead_cm,
-            wheelbase_cm=a.wheelbase_cm,
-            steer_limit=float(STEER_LIMIT),
-            steer_gain=a.planner_steer_gain,
-            stop_cm=a.stop_cm,
-            right_bias=a.right_bias,
-            black_l_max=a.black_l_max,
-            black_chroma_max=a.black_chroma_max,
-            homography_path=a.homography,
-            preset="region" if region else "default",
-        )
-        planner = LocalAStarPlanner(pcfg, region=region)
-        log("A* local planner ON: %dx%d grid (%.1fcm/cell = %.1fx%.1fm), inflate=%.0fcm, lookahead=%.0fcm, ir_exit_stop=%s"
-            % (pcfg.rows, pcfg.cols, pcfg.cell_cm,
-               pcfg.rows * pcfg.cell_cm / 100.0, pcfg.cols * pcfg.cell_cm / 100.0,
-               pcfg.inflate_cm, pcfg.lookahead_cm, a.ir_exit_stop))
+        if net is not None:
+            if meta.get("view") != "raw":
+                sys.exit("--model with --planner dijkstra needs a behaviour-cloning model trained on the raw "
+                         "view (its meta.json has \"view\": \"raw\"), e.g. models/bc_final/model.onnx")
+            from hybrid import HybridArbiter
+            brain.hybrid = HybridArbiter(planner, straight_bias=a.straight_bias, align_tol_deg=a.hybrid_align_deg,
+                                         mode=a.fusion, dijkstra_weight=a.dijkstra_weight,
+                                         free_space_frac=a.free_space_frac,
+                                         temperature=float(meta.get("temperature", 1.0)), match=a.match)
+            log("BEHAVIOUR CLONING + DIJKSTRA (%s): %s%s; BC confidence temperature %.2f"
+                % (a.fusion, a.model,
+                   (", BC decides and steers when Dijkstra finds its choice safe (match: %s), otherwise "
+                    "Dijkstra's own path is the fallback" % a.match) if a.fusion == "check" else
+                   (", steering = %.0f%% Dijkstra + %.0f%% BC, Dijkstra alone on open floor (>= %.0f%% free) "
+                    "or when the blend is unsafe" % (100 * a.dijkstra_weight, 100 - 100 * a.dijkstra_weight,
+                                                     100 * a.free_space_frac)) if a.fusion == "blend" else
+                   ", BC picks the direction, Dijkstra vetoes", float(meta.get("temperature", 1.0))))
     armed = threading.Event()
     if not a.wait_go:
         armed.set()
@@ -1288,6 +1311,47 @@ def main():
                 b"<a href='/raw.png' style='color:#6cf;font:16px sans-serif;margin:8px;"
                 b"display:inline-block'>Save raw frame</a></body></html>"
             )
+
+    rec, rec_dec = None, None
+    if a.record:
+        # Self-learning recording: frames + what the car did, so the BC network can be retrained on its
+        # own driving, weighted by the rewards (the human's V/X marks, black line crossed, near-misses).
+        import csv as _csv
+        from collect_bridge import Recorder
+        rec = Recorder(a.record, 90)
+        rec_dec_f = open(os.path.join(rec.dir, "decisions.csv"), "w", newline="")
+        rec_dec = _csv.writer(rec_dec_f)
+        rec_dec.writerow(["frame_id", "state", "source", "bc_decision", "bc_steer", "dijkstra_decision",
+                          "dijkstra_steer", "final_decision", "final_steer", "v", "plan_blocked", "why"])
+        if stream:
+            def _api_mark(q):
+                kind = q.get("kind")
+                if not rec.active:
+                    return {"ok": False, "why": "not recording yet - press GO first"}
+                n = rec.mark(kind)
+                if n is None:
+                    return {"ok": False, "why": "kind must be good or bad"}
+                log("MARK %s (%d so far) at frame %d" % ("GOOD" if kind == "good" else "BAD", n, rec.n - 1))
+                return {"ok": True, "kind": kind, "count": n, "frame": rec.n - 1}
+            stream.api["/api/mark"] = _api_mark
+            keys = (b"<div style='color:#ddd;font:16px sans-serif;margin:8px'>Recording for self-learning: "
+                    b"press <b>V</b> = good move, <b>X</b> = bad move (marks the last 2 s). "
+                    b"<span id='mk' style='font-weight:bold'></span></div>"
+                    b"<button onclick=\"mark('good')\" style='background:#2a9d3f;color:#fff;border:0;"
+                    b"padding:8px 22px;font:bold 16px sans-serif;border-radius:6px;margin:8px'>V good</button>"
+                    b"<button onclick=\"mark('bad')\" style='background:#c0392b;color:#fff;border:0;"
+                    b"padding:8px 22px;font:bold 16px sans-serif;border-radius:6px;margin:8px'>X bad</button>"
+                    b"<script>function mark(k){fetch('/api/mark?kind='+k).then(r=>r.json()).then(j=>{"
+                    b"var e=document.getElementById('mk');if(j.ok){e.textContent=(k=='good'?'GOOD':'BAD')+"
+                    b"' #'+j.count+' (frame '+j.frame+')';e.style.color=(k=='good'?'#4f4':'#f55');}"
+                    b"else{e.textContent=j.why;e.style.color='#fc3';}})}"
+                    b"document.addEventListener('keydown',function(ev){var k=ev.key.toLowerCase();"
+                    b"if(k=='v')mark('good');if(k=='x')mark('bad');});</script>")
+            if stream.index is None:
+                stream.index = (b"<html><body style='background:#111;margin:0'>"
+                                b"<img src='/stream' style='width:100%;max-width:960px'><br></body></html>")
+            stream.index = stream.index.replace(b"</body></html>", keys + b"</body></html>")
+        log("SELF-LEARNING recording ON: %s (starts at GO; V/X on the :8080 page)" % rec.dir)
 
     log("waiting for camera...")
     while cam.read()[0] is None:
@@ -1397,8 +1461,6 @@ def main():
                         planner.fp.draw(sv, 100, planner.fp.clear_distance((pr > 0.5).astype(np.uint8), 100))
                         planner.draw_path(sv, vis["plan"])
                         vis["seg_view"] = sv
-                elif planner is not None:
-                    vis["plan"] = planner.plan_from_vision(vis, reading)
             if net is not None:
                 # same view the training images had: whole raw view / region / bottom half of 320x240
                 fh = frame.shape[0]
@@ -1431,6 +1493,27 @@ def main():
                     send_steer = 0
             pico.write(json.dumps({"cmd": "drive", "v": v, "steer": send_steer}))
             last_v, last_steer = v, send_steer
+            if rec is not None and not standby:
+                rec.start()
+                rawf_rec = cam.read_raw()[0]
+                rawf_rec = frame if rawf_rec is None else rawf_rec
+                ir3 = list(ir_val[:3]) if ir_val else [None, None, None]
+                # same columns as a manual session: the label is what the car actually did
+                rec.add(rawf_rec, time.time(), {
+                    "phase": "drive", "steer_cmd_deg": send_steer, "steering_servo_deg": send_steer,
+                    "steer_norm": round(send_steer / STEER_LIMIT, 4), "speed_pct": v,
+                    "speed_norm": round(v / 100.0, 4),
+                    "direction": "forward" if v > 0 else "reverse" if v < 0 else "stopped",
+                    "sonar_servo_deg": servo["angle"], "sonar_cm": s_raw,
+                    "sonar_age_s": round(time.time() - sonar["t"], 3) if sonar["t"] else None,
+                    "ir_l": ir3[0], "ir_m": ir3[1], "ir_r": ir3[2]})
+                d = getattr(brain, "decision", None)
+                pl = info.get("plan")
+                rec_dec.writerow([rec.n - 1, info["state"], d.source if d else "",
+                                  d.bc_decision if d else "", "%.1f" % d.bc_steer if d else "",
+                                  d.dijkstra_decision if d else "", "%.1f" % d.dj_steer if d else "",
+                                  d.final_decision if d else "", send_steer, v,
+                                  bool(pl.blocked) if pl is not None else "", info.get("why", "")])
             # move the sonar servo (not more often than every 0.25 s, except during CHECK / SETTLE)
             if can_look and look != servo["angle"] and (t0 - servo["t"] > 0.25 or info["state"] in ("CHECK", "SETTLE")):
                 servo["angle"], servo["t"] = look, time.time()
@@ -1455,6 +1538,13 @@ def main():
         pass
     finally:
         pico.write('{"cmd": "drive", "v": 0, "steer": 0}')
+        if rec is not None:
+            rec_dec_f.close()
+            rec.close({"source": "autonomous (self-learning)", "view": "raw", "planner": "dijkstra",
+                       "fusion": a.fusion, "seg_model": a.seg_model, "bc_model": a.model,
+                       "exit_crossed": brain.state == "EXIT_DONE"})
+            log("session saved: %s (%d frames, marks %s, exit crossed: %s)"
+                % (rec.dir, rec.n, rec.marks, brain.state == "EXIT_DONE"))
         if can_look:
             pico.write('{"cmd": "look", "a": 0}')
         pico.close()

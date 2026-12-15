@@ -16,13 +16,13 @@ Early runs suffered from obstacle collisions because assumed dimensions and unco
 | **Robot width** | `17.0 cm` | **`18.0 cm`** (`17 cm` chassis + `1 cm` front-wheel steer swing) | `footprint.py` (`ROBOT_WIDTH_CM`), safety box `29 × 21 cm` |
 | **Wheelbase** | `15.0 cm` | **`15.0 cm`** | `dijkstra_planner.py`, `avoid_bridge.py` (`--wheelbase-cm`) |
 | **Camera lens height** | `15.0 cm` | **`14.5 cm`** | `footprint.py` (`CAM_HEIGHT_CM`) |
-| **Camera FOV & pitch** | `66° × 41°`, `0.0°` | **`64.2° × 38.9°`**, **`-2.8°`** (tilted up) | `footprint.py`, `avoid_bridge.py` (`--v5-pitch-deg`) |
-| **Camera lens → front bumper** | `10.0 cm` (assumed) | **`14.0 cm`** | `path_planner.py`, `avoid_bridge.py` (`--v5-lens-offset-cm 14.0`) |
+| **Camera FOV & pitch** | `66° × 41°`, `0.0°` | **`64.2° × 38.9°`**, **`0.0°`** (mounted level; the earlier `-2.8°` is no longer used) | `footprint.py`, `avoid_bridge.py` (`--v5-pitch-deg`) |
+| **Camera lens → front bumper** | `10.0 cm` (assumed) | **`14.0 cm`** | `planner_common.py`, `avoid_bridge.py` (`--v5-lens-offset-cm 14.0`) |
 | **Camera lens → sonar face** | — | **`8.0 cm`** | Hardware layout reference |
 | **Sonar face → front bumper** | `0.0 cm` (uncompensated) | **`5.5 cm`** | `avoid_bridge.py` (`--sonar-offset-cm 5.5`) |
 | **Sonar height from floor** | — | **`4.5 cm`** (centre of sensor) | Hardware layout reference |
 | **Obstacle inflation radius** | `10.0 cm` | **`12.0 cm`** (`9.0 cm` half-width + `3.0 cm` margin per side — keeps `>= 28–30 cm` two-obstacle gaps open & centered) | `dijkstra_planner.py`, `avoid_bridge.py` |
-| **Minimum passable gap width** | Not checked | **`24.0 cm`** (`18 cm` robot + `3 cm/side` margin) | `path_planner.py` (`v5_narrow_gap_mask`), `--min-gap-cm 24.0` |
+| **Minimum passable gap width** | Not checked | **`24.0 cm`** (`18 cm` robot + `3 cm/side` margin) | `planner_common.py` (`v5_narrow_gap_mask`), `--min-gap-cm 24.0` |
 | **Sonar close-stop distance** | `15.0 cm` | **`22.0 cm`** (from front bumper; servo held steady at `0°` during `DRIVE` to prevent `0.2 s` settle dropouts) | `avoid_bridge.py` (`--stop-cm 22.0`, `--slow-cm 45.0`) |
 
 ### Live 50 cm Calibration Verification
@@ -60,7 +60,7 @@ Both sensors now share the exact same **`0 cm = front bumper`** origin without e
 
 1. **Full-lock steering scrub stalls (`±35°`):**
    - *Issue:* Commanding full `±35°` Ackermann lock scrubbed the front tyres and stalled the TT drive motor even on open floor.
-   - *Fix:* Capped `--drive-steer-max 26`, `--turn-steer-max 22`, and `--reverse-steer 20`; tuned Pure Pursuit (`--planner-steer-gain 1.25`, adaptive lookahead `26–42 cm` with chord-clearance guard, `--steer-smooth 0.4`); and applied `--turn-boost 6` from `|steer| >= 20°` (`--speed 36`, `--min-speed 33`, `--reverse-speed 38`).
+   - *Fix:* Capped `--drive-steer-max 26`, `--turn-steer-max 22`, and `--reverse-steer 20`; tuned Pure Pursuit (`--planner-steer-gain 1.25`, adaptive lookahead `26–42 cm` with chord-clearance guard, `--steer-smooth 0.4`); and applied `--turn-boost 6` from `|steer| >= 20°` (`--speed 36`, `--min-speed 33`, `--reverse-speed 38`). Later lowered to `--speed 30 --min-speed 30` for the BC + Dijkstra runs (the car ran over obstacles at 36); reversing stays at 38. If the car stalls at 30, use `--speed 33 --min-speed 33`.
 2. **Over-sharp turnarounds & left/right steering oscillation:**
    - *Issue:* When turning around to find the exit or approaching a centered card, the robot snapped sharply or oscillated between passing left and right.
    - *Fix:* Added side-commitment hysteresis (`side_hysteresis = 2.5`), gentler turnaround durations (`--turn-s 0.7`, `--reverse-s 0.75`), and disabled mid-range `INSPECT/BACKOFF` (`--inspect-cm 0`).
@@ -77,6 +77,7 @@ Both sensors now share the exact same **`0 cm = front bumper`** origin without e
 5. **False `EXIT CROSSED` stops on obstacle cards:**
    - *Issue:* Grazing an obstacle card with black printed borders tripped the downward IR exit-line detector and halted the run prematurely.
    - *Fix:* Finish-line stop now requires all 3 IR sensors (`--ir-exit-count 3`), 2 consecutive frames, `2.0 s` startup grace (`--ir-exit-grace-s 2.0`), forward `DRIVE` state only, `not plan.blocked`, `patch_ok`, and `sonar >= 27 cm` (`stop_cm + 5 cm`).
+   - *Later fix (BC + Dijkstra runs, speed 30):* the real exit line was never detected: black tape always makes the bumper patch look "not floor" (`patch_ok` false), the planner is often blocked near the exit wall, and the tape passes under the car in about 0.1 s (one or two IR readings at 10 Hz). Now: 2 of 3 sensors (`--ir-exit-count 2`), 1 reading (`--ir-exit-frames 1`), IR read 15 times a second (`--ping-hz 15`), any state except `REVERSE`; kept the `2.0 s` grace and the sonar `>= 27 cm` condition (the card case). If a card border stops a run again, use `--ir-exit-count 3`.
 
 ---
 
@@ -86,14 +87,15 @@ Both sensors now share the exact same **`0 cm = front bumper`** origin without e
 ```bash
 # 1. Copy runtime files to /tmp/dijkstra_nav on the Pi (does not modify ~/lab or /home/adeept)
 ssh adeept@10.42.0.1 "mkdir -p /tmp/dijkstra_nav"
-scp avoid_bridge.py collect_bridge.py dijkstra_planner.py path_planner.py \
-    footprint.py homography_default.json test_dijkstra_planner.py \
+scp avoid_bridge.py collect_bridge.py dijkstra_planner.py planner_common.py hybrid.py \
+    footprint.py test_dijkstra_planner.py \
     adeept@10.42.0.1:/tmp/dijkstra_nav/
 
 # 2. Launch in STANDBY mode (motors off until you click GO on :8080)
 ssh adeept@10.42.0.1 "cd /tmp/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py \
-    --wait-go --planner dijkstra --v5-encoder ~/lab/models/v5"
+    --wait-go --v5-encoder ~/lab/models/v5"
 ```
+(`--planner dijkstra` is the default now; the A* planner was removed.)
 
 Open **`http://10.42.0.1:8080`** in your browser:
 1. Refresh once, position the robot, and start screen recording.
@@ -111,7 +113,7 @@ Open **`http://10.42.0.1:8080`** in your browser:
 | Option | Default | Purpose |
 |---|---|---|
 | `--wait-go` | off | Start in `STANDBY` (live view + motors off) until **`GO`** is clicked on `:8080` |
-| `--planner dijkstra` | `none` | Enable single-source Dijkstra local planner + Pure Pursuit |
+| `--planner` | `dijkstra` | Single-source Dijkstra local planner + Pure Pursuit (`none` = older modes without a planner; A* removed) |
 | `--v5-encoder PATH` | `None` | Path to unmodified `robot_lab_v5` model folder (`encoder_heads.onnx` + `encoder_meta.json`) |
 | `--v5-lens-offset-cm` | `14.0` | Measured camera lens → front bumper distance (cm) |
 | `--sonar-offset-cm` | `5.5` | Measured sonar face → front bumper distance (cm) |
@@ -121,7 +123,7 @@ Open **`http://10.42.0.1:8080`** in your browser:
 | `--drive-steer-max` / `--turn-steer-max` | `26` / `22` | Steering caps (deg) to prevent Ackermann scrub stalls |
 | `--turn-settle-s` | `0.35` | Post-`TURN` pause (s) for blur-free camera + centered sonar check |
 | `--planner-close-block-frames` | `2` | Fast close-obstacle (`d <= 25 cm`) block confirmation frames |
-| `--ir-exit-count` | `3` | Downward IR sensors (of 3) required for black exit-line stop |
+| `--ir-exit-count` | `2` | Downward IR sensors (of 3) required for black exit-line stop (`3` if card borders cause false stops) |
 
 ---
 
@@ -145,9 +147,115 @@ cd /tmp/dijkstra_nav && ~/venv-robot/bin/python test_dijkstra_planner.py
 |---|---|
 | `avoid_bridge.py` | Main Pi 5 autonomous controller (`DRIVE`/`CHECK`/`REVERSE`/`TURN`/`SETTLE`/`EXIT_RUN`/`STANDBY`), sonar fusion, `:8080` MJPEG stream |
 | `dijkstra_planner.py` | Single-source 8-connected Dijkstra planner, Euclidean inflation (`12.0 cm`), blind-spot obstacle memory, side hysteresis, Pure Pursuit |
-| `path_planner.py` | `V5Encoder` ONNX wrapper, `v5_present_mask`, `v5_narrow_gap_mask`, `v5_head_to_grid`, and `:8080` radar overlay renderer |
-| `footprint.py` | Measured physical robot geometry (`26 × 18 cm`, `14.5 cm` camera height, `64.2° × 38.9°` FOV, `-2.8°` pitch) & corridor projection |
+| `planner_common.py` | Shared planner pieces (was `path_planner.py`, A* removed): `PlannerConfig`/`PlanResult`, sonar injection, Pure Pursuit, `V5Encoder` ONNX wrapper, `v5_present_mask`, `v5_narrow_gap_mask`, `v5_head_to_grid`, and `:8080` radar overlay renderer |
+| `hybrid.py` | Behaviour cloning + Dijkstra arbiter (section 7) |
+| `footprint.py` | Measured physical robot geometry (`26 × 18 cm`, `14.5 cm` camera height, `64.2° × 38.9°` FOV, level camera, 0° pitch) & corridor projection |
 | `collect_bridge.py` | Pi 5 camera (`picamera2`) + USB serial bridge to the Pico |
 | `test_dijkstra_planner.py` | Self-contained 19-test planner + controller verification suite |
 | `models/v5/` | Local backup copy of `robot_lab_v5` ONNX encoder (`encoder_heads.onnx`, `encoder_meta.json`, unmodified) |
 | `models/seg_final/` | Legacy segmentation model from Hriday's branch (retained for reference; superseded by `models/v5/`) |
+
+---
+
+## 7. Behaviour cloning + Dijkstra (`hybrid.py`, `--model`)
+
+Adds Hriday's behaviour-cloning steering network (`models/bc_r2`, trained on the team's manual
+driving with reward weights, raw 16:9 view) on top of the Dijkstra planner above. **BC makes the
+decision, Dijkstra checks it and is the fallback** (`--fusion gate`, the default):
+
+| Situation | Who steers |
+|---|---|
+| Dijkstra has a safe path in BC's direction and BC's own heading is clear | **BC's own angle** (`BC`) |
+| Dijkstra has a safe path in BC's direction, but not as sharp as BC asked | **BC's direction, along Dijkstra's path that way** (`BC dir+path`) |
+| No safe path in BC's direction | **Dijkstra's own best path** (`override`, the fallback) |
+| Planner finds no path | `blocked`: the existing stop / CHECK / REVERSE / TURN logic, unchanged |
+
+Why not Dijkstra first: with no goal point, Dijkstra's own choice is just the cheapest open floor, so
+in a cluster of obstacles it tends to circle back to the empty area the car came from. Letting BC
+decide, and Dijkstra only veto unsafe choices, keeps the direction the human driving taught. On the
+592 round-2 test frames BC's direction was kept on 50% of the frames where a path existed
+(Dijkstra overrode 32% of all frames, 36% blocked); this also had the best clear-heading score of
+the modes tried. The other modes are still available: `--fusion check` (stricter: BC's exact angle
+must be clear, else Dijkstra; kept BC on only 19% of frames with a path) and `--fusion blend`
+(75% Dijkstra + 25% BC, Dijkstra alone on open floor).
+
+BC's "blocked" output is **not** used to stop or slow the car (on held-out frames it flags 30-47% of
+normal driving frames), and its steering probabilities are softened by a fitted temperature (3.4, in
+`meta.json`) because the raw network is over-confident (85% confidence at 55-74% accuracy). All
+existing safety (sonar 22 cm stop, steering caps, TURN abort, SETTLE, IR rules) is untouched: the
+arbiter only replaces the steering target inside the planner's `DRIVE` branch.
+
+The `:8080` header's second line shows the three **decision columns**, e.g.
+`BC left +30 | Dijkstra right -28 | final left +30 (BC)`, and the console adds running
+shares (`BC 12% | BC dir+path 20% | override 32% | blocked 36%`).
+
+```bash
+# copy (adds hybrid.py and the BC model)
+scp avoid_bridge.py collect_bridge.py dijkstra_planner.py planner_common.py footprint.py hybrid.py \
+    adeept@10.42.0.1:/tmp/dijkstra_nav/
+ssh adeept@10.42.0.1 "mkdir -p /tmp/dijkstra_nav/models"
+scp -r ~/adeept_astar/Hriday/models/seg_r2 ~/adeept_astar/Hriday/models/bc_r2 adeept@10.42.0.1:/tmp/dijkstra_nav/models/
+
+# run (STANDBY until GO)
+ssh adeept@10.42.0.1 "cd /tmp/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py \
+    --wait-go --seg-model models/seg_r2/model.onnx --model models/bc_r2/model.onnx"
+```
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--model PATH` | off | BC network; with `--planner dijkstra` turns on BC + Dijkstra (without it: v5+Dijkstra alone, as before) |
+| `--fusion` | `gate` | `gate` as above; `check` (stricter); `blend` (weighted) |
+| `--match` | `safe` | `check` only: `direction` also requires BC's right/straight/left to equal Dijkstra's |
+| `--dijkstra-weight` | `0.75` | `blend` only: Dijkstra's share of the steering |
+| `--free-space-frac` | `0.5` | `blend` only: open-floor share above which Dijkstra steers alone (`> 1` = off) |
+
+Tests: `python -m pytest test_hybrid_v5.py` (7 tests on synthetic `v5` grids: blend open floor,
+never turns into cards BC points at, exact 75:25 blend, blocked, gate mode, check mode fallback and
+check mode on open floor).
+
+---
+
+## 8. A* removed
+
+The bird's-eye A* planner (`--planner astar`, in `path_planner.py`) is gone: A* needs a goal point
+and the arena has none, so the team uses Dijkstra (`dijkstra_planner.py`) only, and it is now the
+default `--planner`. The parts of `path_planner.py` that Dijkstra and the live view also use were
+kept in **`planner_common.py`**; the A* search, its costmap and goal selection, the colour black-line
+detector, the homography presets (`homography_default.json`), the A* tests (`test_path_planner.py`)
+and the A*-only options (`--inflate-cm`, `--homography`, `--black-l-max`, `--black-chroma-max`) were
+removed. `--planner none` still runs the older modes without a planner.
+
+---
+
+## 9. Self-learning runs (reward-weighted, Dijkstra as the base)
+
+The car drives itself (BC decides, Dijkstra checks and falls back) and records what it does; the
+person watching gives the rewards. The steering network is then retrained on its own runs,
+weighted by those rewards, and the next round drives with the new network.
+
+**On the car** (`--record`): every frame is saved in the same session format as manual recording
+(whole raw view, `labels.csv` with the command the car actually sent), plus `decisions.csv` (BC's,
+Dijkstra's and the final decision, who steered, state). On the `:8080` page press **V** (good move)
+or **X** (bad move), or click the buttons; each mark covers the last 2 s. Recording starts at GO
+and the session is saved when you stop the program (Ctrl-C), with `exit_crossed` in `meta.json`.
+
+```bash
+ssh adeept@10.42.0.1 "cd /tmp/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py --wait-go \
+    --seg-model models/seg_r2/model.onnx --model models/bc_r2/model.onnx --record ~/car_dataset_raw1"
+```
+One run per start: place the car, GO, mark moves, Ctrl-C after the line (or when it gives up).
+
+**Rewards** (`reward_scoring.py`, per frame): run reached the line ×1, else
+×0.5; X: the 2 s before dropped; V: ×2; sonar near-miss (< 20 cm ahead): the 1.5 s before dropped;
+turning away from something close that opens up: ×1.5; steering flip-flopping: ×0.5.
+
+**On the laptop** (in `~/adeept_astar/Hriday`):
+```bash
+rsync -av --ignore-existing adeept@10.42.0.1:car_dataset_raw1/ ~/car_dataset_raw1/
+python3 prepare_dataset.py --root ~/car_dataset_raw1 --seg-split
+python3 reward_scoring.py --root ~/car_dataset_raw1
+python3 train.py --root ~/car_dataset_raw1 --reward --init-from models/bc_r2 --epochs 10 --out models/bc_rl1
+```
+`--init-from` fine-tunes the current steering network on all sessions (manual + self-learning);
+self-learning frames are labelled with the car's own command, without the 0.2 s human
+reaction shift. Then copy `models/bc_rl1` to the Pi and use it for the next round.

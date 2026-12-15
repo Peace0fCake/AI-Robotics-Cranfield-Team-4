@@ -32,7 +32,7 @@ MARGIN_CM = 1.5                 # per side -> 29 x 21 cm
 CAM_HEIGHT_CM = 14.5            # measured lens height on adeept6 (14.5-15.0 cm)
 CAM_FORWARD_CM = 0.0            # camera position ahead of the robot's centre (0 = centred)
 HFOV_DEG, VFOV_DEG = 64.2, 38.9  # measured on adeept6's Camera Module 3 (whole sensor, 16:9)
-CAM_PITCH_DEG = -2.8            # measured: camera tilted 2.8 deg UP (+ = down)
+CAM_PITCH_DEG = 0.0             # camera mounted level (no tilt); + = tilted down
 CAR_TOP = 0.88                  # rows below this fraction of the raw view show the car body
 
 
