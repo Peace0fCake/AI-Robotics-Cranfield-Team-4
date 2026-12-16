@@ -1,0 +1,122 @@
+{
+  "best_epoch": 22,
+  "model": {
+    "arch": "v2",
+    "activation": "hardswish",
+    "feat_dim": 128,
+    "width": 1.0,
+    "n_bins": 10,
+    "in_hw": [
+      90,
+      320
+    ],
+    "mask": [
+      0.15,
+      0.85,
+      0.74,
+      1.0
+    ]
+  },
+  "metrics": {
+    "val_loss": 0.16353676557540894,
+    "presence_f1": 0.9820154153582643,
+    "presence_precision": 0.9890741805635422,
+    "presence_recall": 0.9750566893424036,
+    "class_acc": 0.9738081224249558,
+    "acc_human": 0.9631828978622328,
+    "acc_car": 0.9786648313833448,
+    "acc_building": 0.9755213055303718,
+    "dist_mae_m": 0.07161659747362137,
+    "floor_mae_m": 0.10496354848146439,
+    "real_presence_f1": 0.8908296943231442,
+    "real_presence_precision": 0.864406779661017,
+    "real_presence_recall": 0.918918918918919,
+    "real_class_acc": 0.8468468468468469,
+    "real_acc_human": 1.0,
+    "real_acc_car": 1.0,
+    "real_acc_building": 0.75,
+    "real_car_fp": 18,
+    "real_car_called": 46
+  },
+  "confusion_rows_true_cols_pred": [
+    [
+      811,
+      19,
+      12
+    ],
+    [
+      22,
+      1422,
+      9
+    ],
+    [
+      15,
+      12,
+      1076
+    ]
+  ],
+  "real_confusion_rows_true_cols_pred": [
+    [
+      15,
+      0,
+      0
+    ],
+    [
+      0,
+      28,
+      0
+    ],
+    [
+      0,
+      17,
+      51
+    ]
+  ],
+  "classes": [
+    "human",
+    "car",
+    "building"
+  ],
+  "calibration": {
+    "t_presence": 1.05,
+    "t_class": 1.25,
+    "class_ece": 0.0069,
+    "reliability_conf_acc_n": [
+      [
+        0.383,
+        0.667,
+        3
+      ],
+      [
+        0.471,
+        0.286,
+        7
+      ],
+      [
+        0.548,
+        0.578,
+        45
+      ],
+      [
+        0.652,
+        0.592,
+        49
+      ],
+      [
+        0.748,
+        0.818,
+        55
+      ],
+      [
+        0.857,
+        0.784,
+        88
+      ],
+      [
+        0.993,
+        0.995,
+        3151
+      ]
+    ]
+  }
+}

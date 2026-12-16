@@ -1,0 +1,73 @@
+# Stage 1: supervised encoder pretraining (PROJECT_GUIDE 6.1), version 5 (D-027). Same model and training as v4
+# (arch v2, hardswish, 128 features), with:
+#   - the robot's real view: whole 16:9 sensor, 38.9 deg vertical measured on the robot (fov_check), camera
+#     pitched up ~3.3 deg; render 320 x 180, CNN crop = bottom half 320 x 90; 10 bearing bins
+#   - the ultrasonic sensor's region masked to flat grey inside the encoder (camera.sensor_mask)
+#   - sheets as printed: fixed picture size per class, off-centre margins, cardboard backing, tape, sheets
+#     leaning on box walls, a quarter with picture textures cut from robot frames
+#   - labelled robot frames (data/real_lab_1211) mixed into every batch for presence and class; one run held out
+#   - motion blur and a white-balance bias towards the real camera in the augmentation
+# Used by perception/train.py and train_encoder.py. Paths are relative to the repo root.
+# Re-running with the same out_dir resumes from last.pt. Earlier versions: configs/train_encoder_v1.yaml ...
+# configs/train_encoder_v4.yaml.
+
+data:
+  arena_config: configs/arena.yaml
+  dir: data/sim_v5          # shards from perception/dataset/generate.py (floor labels version 2)
+  floor_version: 2          # 2 = free floor up to walls/boxes only (sheets are the obstacle head's job)
+  frames: 30000
+  val_shards: 2             # the last N shards are held out for validation
+  real_dir: data/real_lab_1211/frames   # review sheets: predictions on all robot frames (train runs included)
+  max_dist: 3.0             # metres; distances are learned as a fraction of this
+
+real:                       # labelled robot frames, presence + class only (scripts/label_real_frames.py)
+  dir: data/real_lab_1211   # labels.yaml + frames/
+  val_runs: [20261113_233453_capture169]   # held out: real validation metrics every epoch, not trained on
+  per_batch: 16             # real frames added to every batch of 128 sim frames; a guess
+  weight: 0.5               # their loss weight relative to the sim loss; a guess
+  min_frac: 0.25            # a labelled span covering this share of a bin marks the bin occupied
+
+model:
+  arch: v2                  # v2: shared per-bin head (own columns + neighbours + whole-image features)
+  activation: hardswish     # relu | hardswish | silu (encoder blocks and head; the stem stays ReLU)
+  feat_dim: 128             # features the PPO policy will read (LayerNorm in v2)
+  width: 1.0                # channel multiplier (0.75 for a lighter Pi model)
+  n_bins: 10                # must match labels.n_bins in the arena config
+  # in_hw and mask are filled in from the arena config's camera section by perception/train.py
+
+train:
+  epochs: 40
+  batch_size: 128
+  lr: 0.002
+  weight_decay: 0.0001
+  warmup_epochs: 1
+  seed: 0
+  device: auto              # auto | cpu | cuda (also ROCm builds) | dml (torch-directml on Windows)
+  threads: 0                # CPU threads, 0 = all cores
+  out_dir: runs/encoder/v5
+
+loss:                       # weights of the four terms
+  presence: 1.0
+  cls: 1.0
+  cls_weights: [1.5, 1.0, 1.0]   # human, car, building: a missed human costs more (mild bias)
+  dist: 2.0
+  floor: 2.0
+
+augment:                    # camera-style augmentation on every training batch (needed, PROJECT_GUIDE 5.5)
+  flip: 0.5                 # horizontal flip (bins are mirrored with it; the sensor mask is symmetric)
+  brightness: 0.12          # +- added
+  contrast: [0.85, 1.25]
+  saturation: [0.8, 1.2]
+  white_balance_bias: [0.97, 1.05, 0.975]   # sim only: per-channel gain towards the real camera (lab frames mean
+                                            # RGB 143 / 146 / 123 vs sim v4 159 / 149 / 135)
+  white_balance: 0.06       # per-channel gain +- around that
+  noise: [0.0, 0.03]        # Gaussian sigma, range per image
+  motion_blur_prob: 0.3     # sim only: horizontal box blur, as when turning during the exposure (lab frames:
+  motion_blur_max: 0.015    # median 12.9 ms, 10% over 19 ms); kernel up to this share of the width (5 px at 320)
+  blur_prob: 0.3
+  sharpen_prob: 0.3
+  soften_prob: 0.25         # downscale x2 and back (compression-like softness)
+  shadow_prob: 0.35         # random soft shadow blotches darkening part of the image
+  shadow_strength: [0.08, 0.35]
+
+export_onnx: true

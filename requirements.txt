@@ -4,5 +4,12 @@ numpy
 pillow
 gymnasium
 pyyaml
-# Added in later phases:
-# torch (CPU build locally), stable-baselines3, tensorboard, onnx, onnxruntime, opencv-contrib-python (ArUco)
+matplotlib
+onnx
+onnxruntime
+onnxscript
+tensorboard
+# torch: install separately for your machine (see README, "Setup"):
+#   CPU:          pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   NVIDIA / AMD: the CUDA or ROCm build from pytorch.org
+#   Colab:        already installed

@@ -1,0 +1,146 @@
+# Stage 2: the PPO driving policy, with the frozen encoder in the simulation loop (rl/).
+# The final recipe in one file: train from zero with
+#   python train_policy.py --steps 10000000
+# The model used on the robot reached the same settings in stages (D-045 to D-048 in docs/PROJECT_GUIDE.md).
+# Distances in metres, times in seconds, powers in % of full motor power.
+
+arena_config: configs/arena.yaml   # the lab arena, camera and robot
+encoder: runs/encoder/v5           # frozen encoder: encoder_heads.onnx + encoder_meta.json (10 bearing bins)
+out_dir: runs/policy/final
+seed: 0
+
+curriculum:                # number of sheets per episode grows with the success rate (D-032, D-046)
+  enabled: true
+  levels: [0, 1, 2, 3, 4]  # sheets per episode at each level; classes at random, at most max_per_class each
+  max_per_class: 2
+  promote_success: 0.7     # move up when 70% of the last `window` episodes at this level succeed ...
+  max_steps_per_level: 800000   # ... or after this many steps at the level
+  window: 500
+  easier_prob: 0.2         # share of episodes with a lower level's count, so earlier skills are kept
+  final_counts: [2, 3, 4, 5, 6]   # the last level draws its sheet count from these ...
+  final_weights: [1, 1, 2, 1, 1]  # ... with these weights (5-6 sheets in a third of the episodes)
+
+env:
+  dt: 0.0667               # control period: 15 Hz, the robot's driving loop
+  max_steps: 1350          # 90 s per episode
+  episodes_per_scene: 8    # walls, boxes and sheet sizes are redrawn every 8 episodes; sheets move every episode
+  ensure_path: true        # redraw sheet positions until a robot-wide corridor reaches the finish ...
+  path_clearance: 0.18     # ... of this half-width (robot half-width 0.10 + 8 cm)
+  sheet_gaps:              # D-040: every gap between two sheets at least `open` wide, so no gap looks passable
+    open: 0.30             # but is not (the padded 0.20 m body + 5 cm each side)
+    closed: 0.0
+    walls: false
+  start:                   # where episodes start (D-029, D-047)
+    test_like_prob: 0.75   # as in the test: on the first plaque, any heading except towards the exit
+    forward_prob: 0.7      # the other starts: anywhere before the finish, 70% within +-45 deg of the finish direction
+    forward_deg: 45.0
+    clearance: 0.15        # robot body to walls, boxes and sheets at the start
+    finish_margin: 0.35    # robot centre at least this far before the finish line
+  robot:
+    power_max: 60          # % at action +-1
+    power_min: 28          # below this the car does not move
+    speed_at_power:        # [power %, m/s], used only by the continuous speed mode
+      - [28, 0.08]
+      - [40, 0.18]
+      - [60, 0.30]
+      - [100, 0.50]
+    steer_rate_deg_s: 300  # steering servo speed
+    speed_tau: 0.15        # motor response time constant
+    speed_mode: three_state  # D-041: the speed action picks forward / stop / reverse at fixed, measured powers
+    three_state:
+      threshold: 0.467     # |speed action| under this = stop (power_min / power_max)
+      forward_power: [35, 38]  # straight -> full lock (about 0.25 m/s on the car)
+      reverse_power: 36
+      speed: 0.25          # m/s at those powers, varied per episode by randomise.speed_gain
+  randomise:               # per episode: the real car differs from the model, and the policy is not told how
+    speed_gain: [0.8, 1.2]
+    steer_gain: [0.90, 1.10]
+    steer_bias_deg: [-2.0, 2.0]    # servo trim
+    action_delay_prob: 0.5         # episodes with one extra step of latency
+    yaw_noise_deg: 0.3             # per step: wheel slip, bumps
+  ultrasonic:              # HC-SR04 on a servo that follows the steering
+    min_range: 0.02
+    max_range: 3.0
+    ping_hz: 10
+    guard_cm: 15           # the Pico refuses a forward command when its own ping reads closer
+    cone_half_deg: 0
+    rays_h: 1
+    rays_v: 1
+    noise: 0.01            # m
+    noise_rel: 0.01
+    gain_sigma: 0.02       # per-episode scale error
+    dropout: 0.03          # per reading
+    grazing_deg: 45        # paper hit at a steeper angle than this reflects the sound away ...
+    grazing_dropout: 0.7   # ... with this probability
+  encoder_noise:           # encoder errors measured on robot frames, applied to the encoder output
+    prob: 0.8              # share of episodes with the error model on (the rest see the clean encoder)
+    dist_scale: [0.95, 1.45]   # per episode: real frames read obstacles at 0.6-1.6 m up to ~1.5x too far
+    floor_scale: [0.70, 1.10]  # per episode: free-floor distance scale
+    dist_sigma: 0.03       # per step noise on distances
+    dist_sigma_rel: 0.05
+    floor_sigma: 0.05
+    miss: 0.03             # per bin per step: presence pushed down (missed obstacle)
+    phantom: 0.0           # per bin per step: phantom obstacle. 0 = as the model on the robot was trained
+                           # (intended 0.01, but an earlier key name meant it was never applied)
+    class_swap: 0.04       # per bin per step: class probabilities pushed to a random class
+
+obs:
+  stack: 4                 # memory: the current actor frame + the 3 before it (0.2 s at 15 Hz)
+  ultrasonic: sensor       # sensor | none
+  heading: since_start     # how far the car has turned since it was put down (not which way it faces)
+  lidar_rays: 15           # critic only: a 180 deg scan with the class of each hit
+
+reward:
+  progress: 10.0           # per metre the front bumper moves towards the finish
+  time: -0.08              # per step: waiting costs about -8 (discounted), so it keeps driving (D-045)
+  success: 30.0            # front bumper over the finish line
+  collision: -25.0         # the episode ends; scaled per class below
+  collision_scale: {human: 1.5, car: 0.7, building: 0.7, box: 1.0}   # human -37.5, car/building -17.5
+  out_of_bounds: -10.0     # off the boards
+  timeout: -10.0           # at max_steps
+  steer_change: -0.05      # times (change in steering action)^2, for smooth driving
+  clearance:               # soft margin per class: wider around humans
+    human: 0.25
+    car: 0.06
+    building: 0.06
+  clearance_weight: 0.2    # per step at contact, falling linearly to 0 at the margin
+
+policy:                    # the actor, which runs on the robot
+  arch: mlp
+  hidden: [128, 128]
+  activation: tanh
+  init_log_std: -0.5
+  min_action_std: 0.3      # exploration noise never shrinks below this (training only)
+
+critic:
+  privileged: true         # asymmetric actor-critic: the value net also sees true pose, a ray scan and the
+  hidden: [256, 256]       # episode's hidden randomisation
+  activation: tanh
+
+ppo:
+  total_steps: 10000000
+  num_envs: 16             # simulators in parallel (each renders the camera and runs the encoder)
+  n_steps: 200             # per simulator per update -> batch 3200
+  minibatches: 8
+  epochs: 10
+  lr: 0.0004
+  lr_schedule: linear      # decays to 0 at total_steps (D-046)
+  kl_mean: true            # an epoch's KL = mean over its minibatches (D-037)
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip: 0.2
+  vf_coef: 0.5
+  ent_coef: 0.0
+  max_grad_norm: 0.5
+  target_kl: 0.03          # an update stops early when the policy changes more than this
+  torch_threads: 2
+  snapshot_every: 500000   # kept checkpoints in <run>/ckpt/
+
+eval:
+  episodes: 200            # held-out layouts (seeds not used in training)
+  seed: 12345
+
+episode_log:               # recent training episodes with layout and path (scripts/plot_episodes.py)
+  failed: 100
+  success: 20
+  every_updates: 20

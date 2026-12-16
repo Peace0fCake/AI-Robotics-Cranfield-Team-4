@@ -3,38 +3,82 @@
 # Values marked UNCONFIRMED are stand-ins until measured (docs/PROJECT_GUIDE.md, section 11).
 
 arena:
-  length_x: 3.0
-  width_y: 1.5
+  length_x: 2.41          # MEASURED 2026-12-08 (inner arena; was 3.0 assumed)
+  width_y: 1.11           # MEASURED 2026-12-08 (was 1.5 assumed; the photos suggested ~1.2)
 
 layout:
   # The robot starts on the first plaque (west, by the box end wall) and drives
   # towards +x; obstacles are on the middle and east plaques; the run ends when
   # the robot crosses the black line on the east plaque.
   start_end: west
-  clear_zone: 1.0         # the whole first plaque has no obstacles
+  clear_zone: 0.80        # the whole first plaque (2.41 m / 3) has no obstacles
   start:
-    x: -1.0               # centre of the first plaque
-    x_jitter: [-0.15, 0.15]   # random offset around the centre; a guess
-    y_jitter: [-0.20, 0.20]   # a guess
-    yaw_deg: [-10.0, 10.0]    # 0 = facing +x, down the arena towards the line; a guess
-  finish_line_x: 1.45     # black tape, about 5 cm in from the east plaque's outer edge; estimated from the photo
+    # TEST starts (team, 2026-12-11): the robot is put down anywhere on the first plaque at a random heading:
+    # towards the room wall, the start box wall or the side box wall, not towards the exit. It is not told
+    # which way it faces (obs.heading since_start in configs/train_policy.yaml). Used by rl/env.py for
+    # test-like training episodes and by rl/evaluate.py; training also starts anywhere (env.start there).
+    exit_cone_deg: 60.0   # headings within +-60 deg of the finish direction are not used; "not towards the exit", a guess
+    clearance: 0.08       # robot body to the walls when put down, metres; a guess
+    # Older starts, used only by training configs without env.start (v4): plaque centre, 0 or 180 deg.
+    x: -0.80              # centre of the first plaque (-1.205 + 0.40)
+    x_jitter: [-0.15, 0.15]
+    y_jitter: [-0.20, 0.20]
+    facing_back_prob: 0.8
+    yaw_deg: [-10.0, 10.0]    # error around the nominal heading (0 = facing +x, 180 when facing back)
+  finish_line_x: 1.155    # black tape, about 5 cm in from the east end (1.205 m); the 5 cm is estimated from a photo
 
 floor:
-  plaques: 3             # laid along x, seams every 1 m
+  plaques: 3             # laid along x, splitting the 2.41 m length (~0.80 m each); board sizes not measured
   thickness: 0.01
-  textures:               # one per plaque, in order of increasing x
-    - assets/textures/floor/floor_plain.png          # west plaque, start, by the box end
-    - assets/textures/floor/floor_plain_mirror.png   # middle plaque: no photo yet, mirrored copy
-    - assets/textures/floor/floor_blackline.png      # east plaque, finish line near its +x edge
+  textures:               # one per plaque, in order of increasing x; *_lab = recoloured to the lab photos
+    - assets/textures/floor/floor_plain_lab.png          # west plaque, start, by the box end
+    - assets/textures/floor/floor_plain_mirror_lab.png   # middle plaque: no photo yet, mirrored copy
+    - assets/textures/floor/floor_blackline_lab.png      # east plaque, finish line near its +x edge
+  # Lab photos (Dec): the boards sit on grey carpet. Beyond the finish tape there is a few cm of
+  # white board, then carpet up to the east room wall.
+  decals:                 # per layout, all labelled as floor (seen in the robot frames). [min, max) counts
+    lines: [5, 25]        # straight pen lines
+    arcs: [2, 12]         # curved pencil arcs, like wheel tracks
+    scratches: [10, 60]   # fine short scratches, light or dark
+    tape: [0, 6]          # tape residue
+    shadows: [0, 5]       # soft shadow patches (people, furniture, uneven light)
+    shadow_alpha: [0.04, 0.14]
+  contact_shadow:         # soft darkening along the base of boxes, room walls and sheets
+    width: [0.015, 0.07]  # metres
+    alpha: [0.03, 0.12]
+  surround:
+    texture: assets/textures/floor/carpet.png
+    tile: 0.5             # metres per texture repeat (carpet patch from a room photo; scale estimated)
+    east_depth: 1.5       # finish end of the boards to the east room wall; ESTIMATE from photo 090 (Q21)
 
 walls:
-  # per side: "flat" (type A), "boxes" (type B) or "open" (no wall)
-  # Layout below follows the first arena photo (temporary location); Q21.
+  # per side: "room" (painted room wall with skirting), "flat" (old trunking wall, temporary
+  # location only), "boxes" or "open" (no wall).
+  # FIXED LAYOUT (team, 2026-12-11, D-028): the arena sits along a room wall and does not change.
+  # Facing the finish, the room wall is on the left (north), straight off the boards. The start end
+  # (west, first plaque, always empty) and the right-hand long side (south) are box walls. The finish
+  # end (east) is open: black tape, then the room's normal floor. The per-side random draw that
+  # D-021 added (`layout_random`) is no longer used; sim/arena.py still reads it if present
+  # (configs/arena_v4.yaml keeps it).
   sides:
-    north: flat           # +y, building wall with trunking, windows above
+    north: room           # +y, room wall directly at the arena edge, on the left when facing the finish
     south: boxes          # -y
-    west: boxes           # -x
-    east: open            # +x, black line sticker then carpet; UNCONFIRMED
+    west: boxes           # -x, start end
+    east: open            # +x, finish tape then carpet; the room wall stands floor.surround.east_depth beyond
+  room:
+    texture: assets/textures/background/wall_skirting.png   # bottom 0.5 m: cream paint + wooden skirting
+    tile_width: 0.729     # one texture repeat along the wall, metres
+    band_height: 0.5      # height covered by the texture
+    skirting_height: 0.09 # ESTIMATE from the photos, not measured
+    height: 2.5           # room height, ESTIMATE; only the view above the boxes depends on it
+    upper_rgb: [219, 215, 205]   # plain paint above the band, median of the photo
+    trunking_z: [0.85, 1.05]     # height of the white cable trunking around the room (room photos, Dec)
+    furniture:                   # on the carpet outside the arena, per layout [min, max) counts (room photos)
+      chairs: [0, 3]             # black stacking chairs: thin legs visible at robot height (was [0, 7]:
+                                 # far more than the robot frames show, D-028). Behind the box walls and
+                                 # beyond the open end; none on the room-wall side
+      tables: [0, 2]             # round white tops on grey pedestals
+      cabinets: [0, 2]           # white cabinets
   flat:
     # Temporary location: trunking under the window. Sizes estimated from the
     # photo using the standard 146 mm socket plate as the scale; UNCONFIRMED (Q21).
@@ -48,17 +92,32 @@ walls:
     length: 0.36          # A, along the wall
     thickness: 0.12       # C, depth away from the arena
     height: 0.26          # B, vertical
-    # Per-episode placement error, to imitate boxes put down by hand.
+    # Per-episode placement error, to imitate boxes put down by hand. The boxes stand end to end
+    # in the robot frames: no empty slots and only small joints between them (D-028).
     jitter:
-      along: [-0.015, 0.015]   # shift along the wall, metres
-      out: [0.0, 0.02]         # shift away from the arena (never into it)
-      yaw_deg: [-4.0, 4.0]
+      along: [0.0, 0.0]        # shift along the wall, metres (independent shifts made 10 cm gaps)
+      joint: [0.0, 0.02]       # space between one box and the next
+      row_start: [0.0, 0.18]   # where the first joint falls, so joints are not always at the same place
+      out: [0.0, 0.03]         # shift away from the arena (never into it)
+      yaw_deg: [-5.0, 5.0]
+    gap_prob: 0.0              # chance a slot is left empty (was 0.08; the real walls have no gaps)
+    orientation_probs:         # which face points into the arena
+      long_face: 0.85          # 0.36 x 0.26 face, as in the photos
+      end_face: 0.15           # box turned: 0.12 x 0.26 face inward
     sticker_prob: 0.35         # chance the inward face is the one with the sticker; a guess
-    textures:
-      big_sticker: assets/textures/boxes/box_big_sticker.png   # A x B
-      big_plain: assets/textures/boxes/box_big_plain.png       # A x B
-      top: assets/textures/boxes/box_top.png                   # A x C
-      end: assets/textures/boxes/box_end.png                   # C x B
+    textures:                  # *_lab = recoloured to the lab photos (scripts/make_lab_textures.py)
+      big_sticker: assets/textures/boxes/box_big_sticker_lab.png   # A x B
+      big_plain: assets/textures/boxes/box_big_plain_lab.png       # A x B
+      top: assets/textures/boxes/box_top_lab.png                   # A x C
+      end: assets/textures/boxes/box_end_lab.png                   # C x B
+  long_box:
+    # Long plain brown boxes also form parts of the box walls in the lab photos. Not measured: sizes
+    # read off the photos, randomised over a range because what is in the walls changes.
+    texture: assets/textures/boxes/box_long_plain.png
+    length: [0.6, 1.2]
+    height: [0.25, 0.35]
+    thickness: [0.10, 0.20]
+    prob: [0.0, 0.12]          # per episode: chance a wall slot holds a long box instead of RS PRO boxes
 
 panes:
   # A pane is layers on one body (D-015): a white paper sheet with the printed
@@ -66,49 +125,81 @@ panes:
   thickness: 0.002        # paper sheet
   image_thickness: 0.001  # picture layer
   image_offset: 0.0008    # picture centre out from the paper centre (+ front, - back), so only its outer face shows
-  base_height: 0.0        # gap between floor and bottom edge of the paper, UNCONFIRMED (Q19)
+  base_height: [0.0, 0.01]  # gap between floor and bottom edge of the paper; sheets are taped to the floor
   max_count: 6            # panes pre-allocated in the model = 3 classes x 2
   count_per_class: [1, 2] # each episode has 1 or 2 of every class
   placement:              # panes go anywhere outside the clear zone (layout.clear_zone)
     wall_margin: 0.12     # minimum distance from pane centre to any wall; a guess
     min_spacing: 0.30     # minimum distance between pane centres; a guess
+    # Sheets never lean against the walls in the runs (team, 2026-12-11).
 
-  # Per-episode randomisation. The paper height per class is set below; the
-  # picture fills what the margins leave, at the texture's aspect ratio.
-  # Margin ranges are guesses until the papers are measured (Q19).
+  # D-027 (2026-12-11): the pictures are PRINTED, so the picture size is the same on every sheet of a class
+  # (team). What varies is the hand-cut sheet around it: margins (the picture is often off-centre), lean,
+  # cardboard backing, tape. Picture heights are below (classes.*.picture_height).
+  picture:
+    size_scale: [0.92, 1.08]      # per layout: uncertainty of the ESTIMATED picture heights (not sheet-to-sheet variation)
   paper:
-    height_scale: [0.95, 1.0]     # class paper_height is the maximum
-    margin_side: [0.01, 0.03]     # white border left and right of the picture, each side, metres
-    margin_top: [0.01, 0.03]
-    margin_bottom: [0.01, 0.03]
+    margin: [0.004, 0.025]        # white border, drawn separately for left, right, top and bottom, metres
+    wide_margin_prob: 0.35        # one random side gets a wide border (picture off-centre on its sheet)
+    wide_margin: [0.03, 0.06]     # frame 001334_000700: ~5 cm of white right of the building
+    brace_prob: 0.3               # cardboard strip taped behind the sheet (photos)
+    backing_prob: 0.25            # cardboard behind the paper, its edges showing (frames 001334_000000, _001165,
+                                  # _001270); a guess. The picture still shows from behind (team, 2026-12-11), so a
+                                  # second printed layer is modelled behind the cardboard (D-028)
+    backing_overhang: [-0.004, 0.015]   # per side (not the bottom), metres, when it shows all round; negative = smaller
+    backing_one_side_prob: 0.6    # usually the cardboard is offset and shows on ONE side only (team; the frames above:
+                                  # left, right and top, a little along the top as well)
+    backing_one_side: [0.008, 0.035]    # how far it sticks out on that side, metres
+    backing_one_side_weights: {left: 0.4, right: 0.4, top: 0.2}
+    backing_hidden: [-0.006, 0.002]     # the other sides: flush with the paper edge or just inside it
+    tape:
+      foot_prob: 0.5              # tape across the bottom edge and onto the floor (tan feet in the frames)
+      foot_height: [0.008, 0.025] # up the sheet, metres
+      foot_width: [0.3, 1.0]      # fraction of the paper width
+      foot_floor: [0.005, 0.02]   # on the floor in front of the sheet, metres (labelled as floor)
+      piece_prob: 0.3             # a short piece over the top or a side edge
+      brown_prob: 0.4             # brown parcel tape; otherwise clear tape (slightly grey, see-through)
+  real_texture_prob: 0.25         # picture cut from a real robot frame (classes.*.real_textures) instead of the drawing
   pose:
-    pitch_deg: [-15.0, 15.0]      # leaning back / forward about the bottom edge
-    roll_deg: [-5.0, 5.0]
+    pitch_deg: [-25.0, 8.0]       # leaning back (negative) / forward about the bottom edge; most lean back in the frames
+    far_lean_prob: 0.12           # some lean far back (frames 001334_001270, 001430)
+    far_lean_deg: [-50.0, -25.0]
+    roll_deg: [-3.0, 3.0]         # sideways tilt: hardly any (team, 2026-12-11; was +-8)
     # Yaw 0 = the sheet stands square across the arena, facing the start end
-    # (and, being two-sided, the back wall as well).
-    yaw_deg: [-15.0, 15.0]
-    yaw_wide_prob: 0.1            # "usually" facing: now and then one is turned further
-    yaw_wide_deg: [-60.0, 60.0]
+    # (and, being two-sided, the back wall as well). Team, 2026-12-11: sheets are placed carefully along the
+    # width of the arena, so they face a robot driving towards the finish: 0-5 deg off (was up to 20).
+    yaw_sigma_deg: 2.5            # normal around 0: ~2/3 within +-2.5 deg
+    yaw_max_deg: 5.0              # clipped here
 
-  # paper_height: maximum height of the SHEET, compared against a Pixel 8 Pro
-  # standing upright (Q19). Building = full phone height (162.6 mm, published
-  # spec). Human = bottom edge of the camera bar, car = bottom of the power
-  # button: those two are estimates of where those features sit on the phone;
-  # measure them with a ruler.
+  # picture_height: height of the PRINTED PICTURE (bounding box of the drawing, as in the texture), ESTIMATED
+  # from robot frames with the camera's measured f x lens height (adeept6_2026-12-11/robot_lab/fov_check):
+  # car 0.090 m from its height and 0.087 from its width (frames 001334_001165, _000000), human ~0.112, building
+  # ~0.135 (lean and yaw make these two less certain). Consistent with the sheet heights given against a
+  # Pixel 8 Pro (Q19: 10.5 / 13 / 16.3 cm) minus the margins. To measure with a ruler (Q19).
   # aspect: picture width / height, from the prepared texture.
   # Printed in black and white, so the textures are greyscale.
+  # real_textures: the same pictures cut from robot frames (scripts/make_real_pane_textures.py).
   classes:
     human:
       texture: assets/textures/panes/pane_human.png
-      paper_height: 0.130   # ESTIMATE
+      real_textures:
+        - assets/textures/panes/real/human_20261114_001334_000480.png
+        - assets/textures/panes/real/human_20261113_233338_capture_000000.png
+      picture_height: 0.112   # ESTIMATE
       aspect: 0.359
     car:
       texture: assets/textures/panes/pane_car.png
-      paper_height: 0.105   # ESTIMATE
+      real_textures:
+        - assets/textures/panes/real/car_20261114_001334_001165.png
+        - assets/textures/panes/real/car_20261114_001334_000000.png
+      picture_height: 0.088   # ESTIMATE
       aspect: 1.466
     building:
       texture: assets/textures/panes/pane_building.png
-      paper_height: 0.163
+      real_textures:
+        - assets/textures/panes/real/building_20261114_001334_000700.png
+        - assets/textures/panes/real/building_20261114_001334_000715.png
+      picture_height: 0.135   # ESTIMATE
       aspect: 0.551
 
 robot:
@@ -121,21 +212,65 @@ robot:
   collision_width: 0.20
   wheelbase: 0.15         # front axle to rear (driven) axle
   front_axle_x: -0.08     # front (steering) axle behind the bumper; rear axle = front_axle_x - wheelbase = -0.23
-  min_turn_radius: 0.50   # at full lock, "around 50 cm"; taken as measured at the rear-axle centre (Q2)
-  # max_steer_deg follows from the bicycle model: atan(wheelbase / min_turn_radius) = about 16.7 deg.
+  min_turn_radius: 0.214  # at full lock, given 2026-12-09 (was "around 50 cm"); taken as the rear-axle centre (Q2)
+  # max_steer_deg follows from the bicycle model: atan(wheelbase / min_turn_radius) = about 35 deg
+  # (37.7 deg if the radius was measured to the robot's centre instead of the rear axle).
   # How the servo command maps to the wheel angle is not calibrated yet (Q2).
   camera_x: -0.13         # lens, behind the bumper
   ultrasonic:
     pivot_x: -0.08        # servo rotation axis, behind the bumper
     radius: 0.02          # sensor face sits 2 cm in front of the axis (about 6 cm behind the bumper facing forward)
     height: 0.115
+    # HC-SR04 on a servo. Aimed as in the robot's driving code (avoid_bridge.py): servo angle =
+    # steering command x yaw_gain, rounded to 15 deg steps, within +-30 deg, moved at most every 0.25 s.
+    # The sensor is in the camera's view (blurred blob at the bottom edge), so the sim turns it the same way.
+    yaw_follows_steering: true
+    yaw_gain: 1.0         # sensor yaw / steering command (robot code --look-gain)
+    yaw_step_deg: 15
+    yaw_max_deg: 30       # robot code --look-max
+    yaw_min_interval_s: 0.25
+    visual_centre_z: 0.105  # rendering only: puts the blurred sensor where the blob is in the robot frames
+                            # (measured centre 0.115 +- 0.01)
   line_sensor_ahead_of_front_axle: 0.05
+
+render:
+  # Near-flat lighting: the photo lighting is already in the textures (D-019). Randomised per layout.
+  ambient: [0.85, 1.02]
+  light_diffuse: 0.012
+  floor_tint: [0.93, 1.0]     # floor brightness factor (multiplies the texture)
+  floor_tint_channel: 0.02    # small independent colour shift per channel (+-), keeps the boards white
 
 camera:
   name: robot_cam
   height: 0.145           # measured lens height above the floor (corrected from 0.16)
-  tilt_deg: 0.0           # positive = pitched down; fixed level mount, real offset unmeasured (Q4)
-  crop_rows: [96, 192]    # rows kept for the CNN after rendering: bottom half, 256x96 (Q11)
-  fovy_deg: 41.0          # VERTICAL FOV, unchanged by the 4:3 crop. Horizontal becomes about 53 deg (was 66 at 16:9)
-  render_width: 256       # 4:3, central full-height crop of the 16:9 sensor (D-014)
-  render_height: 192
+  tilt_deg: 0.0           # positive = pitched down; nominal mount
+  # D-027: on the robot's own frames (fov_check, 2026-12-11) the horizon is at row 209.8 of 360, i.e. the
+  # camera points 3.3 deg UP. The fixture is not fully rigid and shifts when the robot is handled, so tilt
+  # is randomised around that, not fixed. (The 3.7 deg DOWN of D-023 was measured on the samples/ photos,
+  # which came from a phone.)
+  tilt_range_deg: [-5.5, -1.0]  # per episode (positive = down). Lab frames: 2.2-3.2 deg up over 33 frames from two
+                                # runs, measured on the RS box walls (Q25); the range leaves margin for knocks
+  tilt_jitter_deg: 0.5    # per step (vibration / flex while driving); a guess
+  real_tilt_deg: -2.8     # the robot camera's pitch in the lab frames (horizon at row 204.6 of 360, 28 frames with RS box
+                          # walls, 2026-12-11). Only for drawing predicted free-floor lines on real frames; not used by the sim
+  roll_range_deg: [-2.0, 2.0]   # per episode; a guess, not measured in the frames yet
+  # D-027: the driving code captures the WHOLE 16:9 sensor (640 x 360 frames). The sim renders the same view
+  # at half size; the CNN gets the bottom half, 320 x 90.
+  fovy_deg: 38.9          # VERTICAL FOV, measured on the robot (fov_check): f x lens height = 73.9 px m at 360 rows
+                          # from boxes at 0.55 / 0.92 / 1.29 m -> f = 509 px with the lens at 0.145 m. The datasheet
+                          # 41 deg would make every distance ~6% short. (55.7 deg of D-020 was the phone, v1-v3b.)
+  render_width: 320       # 16:9, whole sensor
+  render_height: 180
+  crop_rows: [90, 180]    # rows kept for the CNN: bottom half, 320 x 90
+  # The ultrasonic sensor sits in front of the lens and shows as a blurred blob at the bottom of every frame
+  # (union over the lab frames: x 19-75 %, rows 322-360 of 360). That region is replaced by flat grey in sim
+  # and real frames alike (inside the encoder), so its look does not matter. Symmetric about the centre so
+  # horizontal flips stay valid. Fractions of the full frame.
+  sensor_mask:
+    x: [0.15, 0.85]
+    y: [0.87, 1.0]
+
+labels:                   # encoder head labels (perception/dataset/labels.py)
+  n_bins: 10              # bearing bins across the crop: 32 px = 6.4 deg each
+  min_px: 6               # sheet pixels (outside the sensor mask) for a bin to count as occupied
+  img_min_px: 12          # picture pixels for the sheet's class to count as readable
