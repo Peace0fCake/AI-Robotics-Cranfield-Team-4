@@ -21,7 +21,7 @@ How it works
      then drive forward turning toward the freer side (a 3-point turn), then carry on.
 Needs collect_bridge.py in the same folder (Pico link + camera thread are reused from it).
 """
-import argparse, json, os, sys, threading, time
+import argparse, json, math, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -210,6 +210,24 @@ class FreeSpace:
 
 
 # ----------------------------------------------------------------------------- decisions
+def floor_edge(prob, w=320, h=180):
+    """Far-end cue from the floor/obstacle map: (share of image columns with floor in view, median row of the
+    floor's far edge, 20-80 % spread of that row). At the finish end the carpet beyond the line is labelled
+    obstacle, leaving a thin floor strip with a straight edge across most of the view; a box filling the view
+    leaves floor in under half the columns. Measured on 18 real moments: far end 0.58-0.84, boxes <= 0.45."""
+    ob = cv2.resize(np.asarray(prob, np.float32), (w, h)) > 0.5
+    rows = []
+    for c in range(8, w - 8, 8):
+        fl = np.flatnonzero(~ob[: h - 20, c])
+        rows.append(fl.min() if len(fl) else -1)
+    rows = np.asarray(rows)
+    have = rows >= 0
+    if have.sum() < 3:
+        return float(have.mean()), 0, 999
+    r = rows[have]
+    return float(have.mean()), int(np.median(r)), int(np.percentile(r, 80) - np.percentile(r, 20))
+
+
 class Controller:
     """Camera picks the direction; the sonar (on its servo) checks it.
 
@@ -318,9 +336,28 @@ class Controller:
             self.side = cam_side
             self._go_reverse(now, "blocked (%s)" % why)
 
+    def _reverse(self, now, dur, why):
+        """Stuck: stand still --stuck-wait-s (0.4 s) first, then REVERSE for dur s. Every time counts as
+        'stuck' (automatic penalty: marks.csv kind 'stuck' when recording, see reward_scoring.py)."""
+        if not getattr(self, "man_active", False):           # a new stuck -> new recovery manoeuvre
+            self.n_stuck = getattr(self, "n_stuck", 0) + 1
+            if getattr(self, "on_stuck", None) is not None:
+                self.on_stuck(why)
+            self.man_active, self.man_legs = True, 0
+            self.man_h0 = getattr(self, "heading", None)
+        else:
+            self.n_stuck = getattr(self, "n_stuck", 0)
+        wait = float(getattr(self.a, "stuck_wait_s", 0.4))
+        if wait > 0:
+            self.pending_rev = dur
+            self.state, self.state_until = "WAIT", now + wait
+        else:
+            self.state, self.state_until = "REVERSE", now + dur
+
     def _go_reverse(self, now, msg):
-        self.state, self.state_until = "REVERSE", now + self.a.reverse_s
-        log("%s -> reverse, then turn %s" % (msg, "left" if self.side > 0 else "right"))
+        self._reverse(now, self.a.reverse_s, msg)
+        log("%s -> STUCK #%d: wait %.1fs, reverse, then turn %s"
+            % (msg, self.n_stuck, getattr(self.a, "stuck_wait_s", 0.4), "left" if self.side > 0 else "right"))
 
     def step(self, vis, sonar, now, ir=None):
         a = self.a
@@ -335,7 +372,12 @@ class Controller:
         nn = vis.get("nn")                                    # (p_right, p_straight, p_left, p_blocked)
         # behaviour cloning + Dijkstra (hybrid.py): Dijkstra 80 : BC 20 by default, Dijkstra alone on
         # open floor or when the blend's heading is not clear. Blocking/stopping stays with the planner.
-        self.decision = (self.hybrid.decide(nn, plan)
+        # lock mode: only lock while driving forward; reversing / checking ends a lock
+        mp_ = getattr(self.hybrid, "mppi", None) if self.hybrid is not None else None
+        if mp_ is not None:                  # sonar as MPPI's hard barrier (forward reading, cm from the bumper)
+            s_cm, s_ang = sonar if sonar else (None, None)
+            mp_.sonar_cm = s_cm if (s_cm is not None and s_ang is not None and abs(s_ang) <= 15) else None
+        self.decision = (self.hybrid.decide(nn, plan, may_lock=self.state == "DRIVE")
                          if (self.hybrid is not None and nn is not None and plan is not None) else None)
 
         # Black tape under the car (3 downward IR sensors, 1 = black; on unless --no-ir-exit-stop):
@@ -390,6 +432,109 @@ class Controller:
                                      "state": "EXIT_RUN", "why": "black seen (IR)",
                                      "src": ("%s %s %.1fms" % (_pname(plan), plan.goal_type, plan.latency_ms)) if plan is not None else None,
                                      "nn": nn, "plan": plan, "ir": ir}
+
+        # Reinforcement-learning driver (rl_driver.py, trained in MuJoCo): it drives, forward and reverse;
+        # the IR finish above, the sonar veto inside RLDriver.step and the Pico's 15 cm guard stay on top.
+        RECOVERY = ("CHECK", "WAIT", "REVERSE", "TURN", "SETTLE", "BACKOFF", "INSPECT")
+        # Finish approach: at the far end the camera sees the grey carpet beyond the black line (labelled
+        # obstacle) and an over-exposed wall, so the map says "blocked" while the sonar has metres of room.
+        # Far from GO, map blocked, sonar echo far away -> creep straight ahead to let the IR find the line.
+        if getattr(self, "rl", None) is not None and plan is not None and self.state == "PROBE":
+            if near is not None and near < getattr(a, "probe_abort_cm", 35.0):
+                self.state, self.probe_next_t = "RL", now + getattr(a, "probe_gap_s", 4.0)
+                log("finish approach aborted: sonar %.0f cm" % near)
+            elif now >= self.state_until:
+                self.state, self.probe_next_t = "RL", now + getattr(a, "probe_gap_s", 4.0)
+                log("finish approach: no line after %.1f s -> back to RL" % getattr(a, "probe_s", 1.5))
+            else:
+                return a.speed, 0, 0, {"centre": centre, "left": left, "right": right, "state": "PROBE",
+                                       "why": "finish approach: map blocked, sonar %s cm" % ("--" if near is None else "%.0f" % near),
+                                       "src": None, "nn": nn, "plan": plan, "ir": ir, "nav": getattr(self, "nav", None)}
+        nav_ = getattr(self, "nav", None)
+        edge = vis.get("floor_edge") if isinstance(vis, dict) else None
+        edge_ok = (edge is not None and edge[0] >= getattr(a, "probe_edge_cov", 0.55)
+                   and edge[1] >= 120 and edge[2] <= getattr(a, "probe_edge_spread", 15))
+        go_ok = (nav_ is None or getattr(a, "probe_min_go_cm", 0.0) <= 0
+                 or math.hypot(nav_.x, nav_.y) >= a.probe_min_go_cm)
+        s_cm_, s_ang_ = sonar if sonar else (None, None)
+        ahead = s_cm_ if (s_cm_ is not None and s_ang_ is not None and abs(s_ang_) <= 10) else None
+        if (getattr(self, "rl", None) is not None and plan is not None
+                and self.state in ("RL", "WAIT", "CHECK", "SETTLE")
+                and getattr(a, "probe_s", 1.5) > 0 and plan.blocked and edge_ok and go_ok
+                and ahead is not None and ahead >= getattr(a, "probe_sonar_cm", 120.0)
+                and now >= getattr(self, "probe_next_t", 0.0)):
+            self.state, self.state_until = "PROBE", now + getattr(a, "probe_s", 1.5)
+            self.rl_stall_t0 = None
+            self.n_probe = getattr(self, "n_probe", 0) + 1
+            if self.rl.delta:
+                self.rl.steer_cmd = 0.0
+            self.side = 0
+            log("finish approach #%d: map blocked by a straight far edge (floor in %.0f%% of columns), sonar %.0f cm "
+                "-> straight ahead %.1f s" % (self.n_probe, 100 * edge[0], ahead, getattr(a, "probe_s", 1.5)))
+            return a.speed, 0, 0, {"centre": centre, "left": left, "right": right, "state": "PROBE",
+                                   "why": "finish approach", "src": None, "nn": nn, "plan": plan, "ir": ir, "nav": nav_}
+        if getattr(self, "rl", None) is not None and plan is not None and self.state in RECOVERY:
+            self.rl_stall_t0 = None              # a rules recovery is running (below); RL resumes after it
+        elif getattr(self, "rl", None) is not None and plan is not None:
+            if self.state != "RL":               # back from a recovery: start the policy from straight wheels
+                self.rl_stall_t0 = None
+                if self.rl.delta:
+                    self.rl.steer_cmd = 0.0
+            v, steer, ai, why = self.rl.step(plan, near, getattr(self, "nav", None), now, stop_cm=a.stop_cm)
+            mp = getattr(self, "rl_mppi", None)
+            if mp is not None and v > 0:
+                # MPPI-RL hybrid: RL decides go/stop/reverse and proposes the steering; MPPI turns the proposal
+                # into a drivable, map- and sonar-checked arc (RL steering = MPPI's main sampling centre)
+                mp.sonar_cm = near
+                ref, extra, bc_txt = float(steer), None, ""
+                if nn is not None and getattr(a, "bc_weight", 0.0) > 0:
+                    # behaviour cloning in the loop: BC's steering (from your driving) and RL's proposal are blended
+                    # into MPPI's reference, and MPPI samples around both of them as well as Dijkstra's
+                    from hybrid import bc_steer, calibrate
+                    T = getattr(self.hybrid, "temperature", 1.0) if self.hybrid is not None else 1.0
+                    bc = float(bc_steer(*calibrate(nn[0], nn[1], nn[2], T)))
+                    w_bc = float(a.bc_weight)
+                    ref = (1.0 - w_bc) * float(steer) + w_bc * bc
+                    extra = (bc,)
+                    bc_txt = " BC %+.0f ref %+.0f" % (bc, ref)
+                    self.last_bc_deg = bc
+                st_m, _cells, info = mp.solve(plan, ref, float(plan.steer_deg), extra=extra)
+                if not info["collides"]:
+                    why += " | MPPI %+.0f (RL %+d%s)" % (st_m, steer, bc_txt)
+                    steer = int(round(st_m))
+                elif getattr(plan, "goal_type", "") != "blocked":
+                    why += " | MPPI unsafe -> Dijkstra %+.0f" % plan.steer_deg
+                    steer = int(round(plan.steer_deg))
+                else:
+                    why += " | no safe arc: stop"
+                    v = 0
+                if self.rl.delta:                 # keep the policy's steering state = what was executed
+                    self.rl.steer_cmd = float(np.clip(steer, -self.rl.steer_max, self.rl.steer_max))
+            # Stall breaker: standing still never changes what the policy sees, so a "stop" (chosen, sonar-vetoed
+            # or "no safe arc") can last forever. After --rl-stall-s without moving, hand over to the rules
+            # recovery (stuck penalty, sonar check left/right, reverse, turn until a way out) and resume after it.
+            if v == 0:
+                if getattr(self, "rl_stall_t0", None) is None:
+                    self.rl_stall_t0 = now
+                elif now - self.rl_stall_t0 >= getattr(a, "rl_stall_s", 1.0):
+                    self.rl_stall_t0 = None
+                    cam_side = plan.escape_side if plan is not None else 1
+                    self._start_escape(now, "RL stalled %.1f s (%s)" % (getattr(a, "rl_stall_s", 1.0), why),
+                                       cam_side, front_cm=near)
+                    self.n_rl_stall = getattr(self, "n_rl_stall", 0) + 1
+                    return 0, 0, 0, {"centre": centre, "left": left, "right": right, "state": self.state,
+                                     "why": "RL stalled -> rules recovery", "src": None, "nn": nn, "plan": plan,
+                                     "ir": ir, "nav": getattr(self, "nav", None)}
+            else:
+                self.rl_stall_t0 = None
+            self.state = "RL"
+            q = self.rl.last_q
+            return v, steer, 0, {"centre": centre, "left": left, "right": right, "state": "RL", "why": why,
+                                 "src": "RL %s  Q=%s" % (self.rl.actions[ai],
+                                                         "" if q is None else " ".join("%.1f" % x for x in q)),
+                                 "nn": nn, "plan": plan, "ir": ir, "hybrid": self.decision,
+                                 "planner": self.hybrid.planner if self.hybrid is not None else None,
+                                 "nav": getattr(self, "nav", None)}
 
         if nn is not None:
             p_r, p_s, p_l, p_b = nn
@@ -483,8 +628,8 @@ class Controller:
                 self.cam_side = cam_side
                 self.side = cam_side
                 self.recover_check = bool(self.can_look)
-                self.state, self.state_until = "REVERSE", now + max(a.reverse_s, 0.85)
-                log("%s -> reverse straight back!" % why)
+                self._reverse(now, max(a.reverse_s, 0.85), why)
+                log("%s -> STUCK #%d: wait %.1fs, reverse straight back!" % (why, self.n_stuck, getattr(a, "stuck_wait_s", 0.4)))
             elif (inspect_cm > 0 and near is not None and near < inspect_cm
                     and side_bg < inspect_min_bg and self.backoff_count < backoff_max):
                 self.backoff_count += 1
@@ -549,6 +694,18 @@ class Controller:
                         self.side, how = 1, "sonar-right-blocked"
                     else:
                         self.side, how = self.cam_side, "camera"
+                    # navigator: when both sides have room, turn back towards the course / away from the
+                    # trail instead (stops the back-off-and-turn loop at the arena's boundary walls)
+                    nav = getattr(self, "nav", None)
+                    pref = nav.trail_side() if nav is not None else 0
+                    roomy = lambda d_: d_ is None or d_ >= a.stop_cm + 15.0
+                    if how != "sonar":                      # longer open view: deeper echo by > 5 cm
+                        dlv = 150.0 if dl is None else dl
+                        drv = 150.0 if dr is None else dr
+                        if abs(dlv - drv) > 5.0:
+                            self.side, how = (1 if dlv > drv else -1), "longer view"
+                        elif pref != 0 and roomy(dl) and roomy(dr):
+                            self.side, how = pref, "trail"
                     chosen_d = dl if self.side > 0 else dr
                     front_ok = (plan is None or not plan.blocked) and (
                         self.skip_check_reverse or (
@@ -562,12 +719,17 @@ class Controller:
                     dr_s = "--" if dr is None else "%d" % round(dr)
                     if front_ok and side_ok:
                         self.turn_plan_block = 0
+                        if not getattr(self, "man_active", False):   # turn (no reverse) is a recovery too
+                            self.man_active, self.man_legs = True, 0
+                            self.man_h0 = getattr(self, "heading", None)
                         self.state, self.state_until = "TURN", now + a.turn_s
                         log("sonar left %s / right %s cm, chose by %s -> turn %s (room ahead, skip reverse)"
                             % (dl_s, dr_s, how, "left" if self.side > 0 else "right"))
                     else:
                         self._go_reverse(now, "sonar left %s / right %s cm, chose by %s"
                                          % (dl_s, dr_s, how))
+        elif self.state == "WAIT" and now >= self.state_until:          # stuck pause over -> reverse
+            self.state, self.state_until = "REVERSE", now + getattr(self, "pending_rev", a.reverse_s)
         elif self.state == "REVERSE" and now >= self.state_until:
             if self.recover_check and self.can_look:
                 self.recover_check = False
@@ -590,8 +752,24 @@ class Controller:
                 turn_why = "still blocked while turning (sonar %.0fcm)" % near
             elif self.turn_plan_block >= turn_need:
                 turn_why = "still blocked while turning (%s d=%.0fcm)" % (_pname(plan), plan.max_depth_cm)
-            if turn_why is not None:        # abort forward TURN immediately on close sonar or planner block
+            man = getattr(self, "man_active", False)
+            h, h0 = getattr(self, "heading", None), getattr(self, "man_h0", None)
+            turned = abs(h - h0) if (h is not None and h0 is not None) else None
+            way_out = (plan is not None and not plan.blocked and plan.max_depth_cm >= a.way_out_cm
+                       and (near is None or near >= a.stop_cm + 15.0))
+            if turn_why is not None and man and self.man_legs < a.recover_legs:
+                # still facing the wall: another reverse + turn leg of the same manoeuvre, same side,
+                # no new sonar check / penalty (a 3-point turn until the car points somewhere open)
                 self.turn_plan_block = 0
+                self.man_legs += 1
+                self.recover_check = False
+                self._reverse(now, self.a.reverse_s, turn_why)
+                log("%s -> recovery leg %d/%d (turned %s deg so far): reverse, turn %s again"
+                    % (turn_why, self.man_legs, a.recover_legs, "?" if turned is None else "%.0f" % turned,
+                       "left" if self.side > 0 else "right"))
+            elif turn_why is not None:      # abort forward TURN immediately on close sonar or planner block
+                self.turn_plan_block = 0
+                self.man_active = False
                 commit_max = getattr(a, "commit_max", 2)
                 if self.commit_streak >= commit_max:
                     cam_side = plan.escape_side if plan is not None else (1 if left > right + a.right_bias else -1)
@@ -599,7 +777,15 @@ class Controller:
                 else:
                     self.commit_streak += 1
                     self._go_reverse(now, "%s (%d/%d)" % (turn_why, self.commit_streak, commit_max))
-            elif now >= self.state_until:
+            elif man and not (way_out or (turned is not None and turned >= a.recover_turn_deg)) \
+                    and now < self.state_until + a.recover_turn_max_s:
+                pass                        # keep turning: no way out yet and not turned enough
+            elif now >= self.state_until or (man and way_out and now >= self.state_until - a.turn_s / 2):
+                if man:
+                    log("recovery done: %s after %d legs, turned %s deg"
+                        % ("way out (%.0f cm clear)" % plan.max_depth_cm if way_out else "turned enough / time",
+                           self.man_legs, "?" if turned is None else "%.0f" % turned))
+                self.man_active = False
                 self.turn_plan_block = 0
                 settle_s = getattr(a, "turn_settle_s", 0.35)
                 if settle_s > 0:
@@ -627,7 +813,7 @@ class Controller:
             v, steer, look = 0, 0, 0
         elif launch == "straight":
             v, steer, look = a.min_speed, 0, 0
-        elif self.state == "INSPECT" or self.state == "SETTLE":
+        elif self.state in ("INSPECT", "SETTLE", "WAIT"):
             v, steer, look = 0, 0, 0
         elif self.state == "BACKOFF":
             v, steer, look = -rev_v, 0, 0
@@ -724,6 +910,8 @@ class Controller:
         return v, steer, look, {"centre": centre, "left": left, "right": right,
                                 "state": self.state, "why": why,
                                 "src": src, "nn": nn, "plan": plan, "ir": ir, "hybrid": self.decision,
+                                "planner": self.hybrid.planner if self.hybrid is not None else None,
+                                "nav": getattr(self, "nav", None),
                                 "side_bg": (left_bg, right_bg)}
 
 
@@ -834,6 +1022,11 @@ def draw(frame, vis, v, steer, info, sonar, fps):
         # Dijkstra mode (v5 or seg_final): show the whole raw view with CNN overlay, safety box & path
         img = vis["seg_view"].copy()
         h, w = img.shape[:2]
+        if info.get("hybrid") is not None and info.get("planner") is not None:
+            from hybrid import draw_bc_path, draw_decision
+            draw_bc_path(img, info["planner"], info["hybrid"])     # BC's predicted path: blue, red after a hit
+            if info["hybrid"].source == "MPPI":
+                draw_decision(img, info["planner"], info["hybrid"])  # MPPI's optimised path: green
     else:
         img = frame.copy()
         h, w = img.shape[:2]
@@ -935,7 +1128,17 @@ def draw(frame, vis, v, steer, info, sonar, fps):
     if plan is not None:
         from planner_common import render_grid_overlay
         cpx = 10 if img.shape[0] >= 440 else (8 if scale > 1 else 5)
-        grid_panel = render_grid_overlay(plan, target_height=img.shape[0], cell_px=cpx, ir=info.get("ir"), active_steer=steer)
+        extra = None
+        if info.get("hybrid") is not None:
+            from hybrid import bc_path_segments, BC_PATH_COL, BC_HIT_COL
+            extra = list(zip(bc_path_segments(info["hybrid"]), (BC_PATH_COL, BC_HIT_COL)))
+            if info["hybrid"].source == "MPPI":
+                extra.append((info["hybrid"].path, (0, 220, 0)))
+        trail = None
+        if info.get("nav") is not None and info.get("planner") is not None:
+            trail = [(info["nav"].trail_cells(info["planner"]), (150, 110, 60))]      # visited floor: grey-blue
+        grid_panel = render_grid_overlay(plan, target_height=img.shape[0], cell_px=cpx, ir=info.get("ir"),
+                                         active_steer=steer, extra_paths=extra, extra_cells=trail)
         if grid_panel.shape[0] > img.shape[0]:
             pad = np.full((grid_panel.shape[0] - img.shape[0], img.shape[1], 3), 20, np.uint8)
             img = np.vstack([img, pad])
@@ -984,7 +1187,50 @@ def build_parser():
     g = ap.add_argument_group("speed (motor %)")
     g.add_argument("--speed", type=int, default=30, help="cruise speed when the way is clear (30%% power)")
     g.add_argument("--min-speed", type=int, default=30, help="slowest speed that still moves the car")
-    g.add_argument("--reverse-speed", type=int, default=38, help="speed while reversing / backing off")
+    g.add_argument("--reverse-speed", type=int, default=30, help="speed while reversing / backing off")
+    g.add_argument("--rl-no-idle-cm", type=float, default=30.0,
+                   help="RL driver: the policy may only choose 'stop' with the sonar under this (cm) or the map blocked (0 = off)")
+    g.add_argument("--away-weight", type=float, default=4.0,
+                   help="rl-mppi: MPPI reward per 5 cm that a plan ends farther from the GO position (0 = off)")
+    g.add_argument("--rl-no-reverse-cm", type=float, default=30.0,
+                   help="RL driver: the policy may only reverse with the sonar under this (cm) or the map blocked (0 = off)")
+    g.add_argument("--probe-s", type=float, default=1.5,
+                   help="RL driver finish approach: drive straight this long when the map is blocked but the sonar "
+                        "is clear far ahead near the far end (0 = off)")
+    g.add_argument("--probe-sonar-cm", type=float, default=120.0, help="finish approach: sonar echo at least this far")
+    g.add_argument("--probe-min-go-cm", type=float, default=0.0,
+                   help="finish approach: also require this far from GO by dead reckoning (0 = off; the estimate "
+                        "undercounts, so the floor-edge cue is used instead)")
+    g.add_argument("--probe-edge-cov", type=float, default=0.55,
+                   help="finish approach: floor in at least this share of image columns (far end 0.58-0.84, boxes <= 0.45)")
+    g.add_argument("--probe-edge-spread", type=float, default=15.0,
+                   help="finish approach: the floor's far edge must be this straight (pixel spread, 320x180)")
+    g.add_argument("--probe-abort-cm", type=float, default=35.0, help="finish approach: stop it if the sonar drops below")
+    g.add_argument("--probe-gap-s", type=float, default=4.0, help="finish approach: wait at least this long between tries")
+    g.add_argument("--bc-weight", type=float, default=0.5,
+                   help="--driver rl-mppi with --model <BC model.onnx>: share of the behaviour-cloning steering in "
+                        "MPPI's reference (0 = RL only, 1 = BC only); MPPI also samples around BC's own angle")
+    g.add_argument("--rl-stall-s", type=float, default=1.0,
+                   help="RL driver: standing still this long hands over to the rules recovery (check, reverse, turn)")
+    g.add_argument("--driver", choices=("rules", "rl", "rl-mppi"), default="rules",
+                   help="rl = the reinforcement-learning policy (rl_driver.py, trained in MuJoCo) drives; rl-mppi = "
+                        "RL decides and proposes the steering, MPPI refines it into a safe drivable arc (Dijkstra "
+                        "if none); both need --planner dijkstra, --seg-model and the camera heading")
+    g.add_argument("--rl-policy", default="models/rl_policy/policy.npz", help="--driver rl: policy weights")
+    g.add_argument("--rl-human", choices=("all", "none"), default="all",
+                   help="--driver rl: which obstacles count as human pictures (widest clearance). 'all' = every "
+                        "obstacle (safe default without a person detector)")
+    g.add_argument("--way-out-cm", type=float, default=80.0,
+                   help="recovery turn ends once the camera map shows this much clear floor ahead")
+    g.add_argument("--recover-turn-deg", type=float, default=90.0,
+                   help="... or once the car has turned this far since it got stuck (camera heading)")
+    g.add_argument("--recover-legs", type=int, default=4,
+                   help="max extra reverse+turn legs in one recovery before a fresh sonar check / side switch")
+    g.add_argument("--recover-turn-max-s", type=float, default=3.0,
+                   help="max seconds a recovery turn may run past --turn-s while looking for a way out")
+    g.add_argument("--stuck-wait-s", type=float, default=0.4,
+                   help="when stuck, stand still this long before reversing (each time is logged as a "
+                        "'stuck' penalty when recording)")
     g.add_argument("--turn-boost", type=int, default=6,
                    help="extra motor %% over --min-speed during sharp turns (|steer|>=25) so full lock never stalls")
     g.add_argument("--start-straight-s", type=float, default=0.5,
@@ -1016,8 +1262,8 @@ def build_parser():
     g.add_argument("--corridor", type=float, default=0.4, help="width fraction the car needs")
     g.add_argument("--stop-free", type=float, default=0.35, help="centre free height that means blocked")
     g.add_argument("--slow-free", type=float, default=0.7, help="centre free height for full speed")
-    g.add_argument("--stop-cm", type=float, default=22.0, help="sonar: blocked closer than this (from front bumper)")
-    g.add_argument("--slow-cm", type=float, default=45.0, help="sonar: start slowing down below this")
+    g.add_argument("--stop-cm", type=float, default=10.0, help="sonar: blocked closer than this (from front bumper)")
+    g.add_argument("--slow-cm", type=float, default=25.0, help="sonar: start slowing down below this")
     g.add_argument("--centre-bias", type=float, default=0.3)
     g.add_argument("--steer-gain", type=float, default=1.5)
     g.add_argument("--steer-smooth", type=float, default=0.4)
@@ -1072,10 +1318,43 @@ def build_parser():
     g.add_argument("--sonar-offset-cm", type=float, default=5.5,
                    help="measured distance from ultrasonic sonar face to front bumper (cm)")
     g = ap.add_argument_group("Dijkstra path planner (--planner dijkstra, the default)")
-    g.add_argument("--fusion", choices=("gate", "check", "blend"), default="gate",
+    g.add_argument("--bc-path-wheelbase-cm", type=float, default=45.0,
+                   help="effective wheelbase for drawing BC's predicted path (measured: the car turns ~3x wider "
+                        "than its 15 cm geometric wheelbase gives, the wheels scrub)")
+    g.add_argument("--no-navigator", action="store_true",
+                   help="turn off the trail + course memory (navigator.py; needs the camera heading)")
+    g.add_argument("--trail-weight", type=float, default=1.5,
+                   help="--fusion mppi: cost per step on floor the car drove over recently (navigator.py)")
+    g.add_argument("--lock-min-cm", type=float, default=45.0,
+                   help="--fusion lock: shortest Dijkstra path (cm along the path) that is locked")
+    g.add_argument("--lock-s", type=float, default=1.8, help="--fusion lock: a lock is let go after this long")
+    g.add_argument("--lock-turn-deg", type=float, default=60.0,
+                   help="--fusion lock: ... or once the car has turned this much since locking (camera heading)")
+    g.add_argument("--fusion", choices=("gate", "check", "blend", "lock", "mppi"), default="gate",
                    help="behaviour cloning + Dijkstra (--planner dijkstra + --model <BC model.onnx>): check = BC decides; if Dijkstra finds BC's direction safe (reachable floor that way and BC's heading clear) BC steers, otherwise Dijkstra's own path takes over (fallback); blend = "
                         "Dijkstra --dijkstra-weight : BC the rest, Dijkstra alone on open floor or when the blended "
-                        "heading is not clear; gate = BC picks the direction, Dijkstra vetoes (hybrid.py)")
+                        "heading is not clear; gate = BC picks the direction, Dijkstra vetoes; lock = BC picks which "
+                        "Dijkstra path (>= --lock-min-cm) to lock and the car follows it until it is gone, "
+                        "--lock-s passed or the car turned --lock-turn-deg; mppi = MPPI optimises the steering around BC's "
+                        "predicted path on Dijkstra's map (mppi.py) (hybrid.py)")
+    g.add_argument("--course-weight", type=float, default=0.0,
+                   help="anti-circling: once the car has turned more than --course-free-deg away from the direction it "
+                        "faced at GO (dead reckoning), Dijkstra prefers goals that turn it back (try 6). OFF by default: "
+                        "on the round-2 runs the dead-reckoned heading drifted by 1-2 full turns per run (full-lock "
+                        "turns at speed 30 scrub, the car moves less than the model assumes), so the rule acted on a "
+                        "wrong heading")
+    g.add_argument("--heading", choices=("camera", "odometry"), default="camera",
+                   help="where the course rule's heading comes from: camera = sideways image shift between frames "
+                        "(camera_heading.py), odometry = dead reckoning from the motor commands (drifted badly)")
+    g.add_argument("--course-free-deg", type=float, default=45.0,
+                   help="heading change from the start that is free (normal avoidance) before the course rule acts")
+    g.add_argument("--course-override", type=float, default=0.75,
+                   help="BC + Dijkstra: when the course pull (0..1, full at course-free-deg + 90) is at least this and "
+                        "BC would turn the car further from the course, Dijkstra steers ('back to course')")
+    g.add_argument("--explore", type=float, default=0.0,
+                   help="self-learning runs: chance per decision to start a small steering offset (try 0.05); it is "
+                        "held ~1 s and only used where the offset heading is clear on the map")
+    g.add_argument("--explore-deg", type=float, default=12.0, help="size of the exploration offset (deg)")
     g.add_argument("--match", choices=("safe", "direction"), default="safe",
                    help="check: when BC's decision counts as matching Dijkstra. safe = Dijkstra finds BC's "
                         "direction collision-free; direction = also the same right/straight/left as Dijkstra")
@@ -1122,7 +1401,7 @@ def build_parser():
                         "(default on; --no-ir-exit-stop to turn off)")
     g.add_argument("--ir-exit-run-s", type=float, default=1.0,
                    help="seconds to keep driving straight after the IR sensors see black, before stopping")
-    g.add_argument("--ir-exit-count", type=int, default=2,
+    g.add_argument("--ir-exit-count", type=int, default=3,
                    help="number of IR sensors (1..3) required to detect black tape for --ir-exit-stop")
     g.add_argument("--ir-exit-frames", type=int, default=1,
                    help="control steps in a row that must see the black reading (tape passes under the car in "
@@ -1245,7 +1524,8 @@ def main():
                                   lookahead_cm=a.lookahead_cm,
                                   wheelbase_cm=a.wheelbase_cm, steer_limit=float(STEER_LIMIT),
                                   steer_gain=a.planner_steer_gain, stop_cm=a.stop_cm,
-                                  right_bias=a.right_bias)
+                                  right_bias=a.right_bias, course_weight=a.course_weight,
+                                  course_free_deg=a.course_free_deg)
             planner = DijkstraPlanner(dcfg)
             log("Dijkstra planner ON (v5): encoder %s (%d bins, %.1fx%.1f deg) -> %dx%d grid (%.0f cm/cell), "
                 "safety box %.0fx%.0f cm, inflate %.1f cm, min_gap %.0f cm"
@@ -1263,7 +1543,8 @@ def main():
             dcfg = DijkstraConfig(rows=a.grid_rows, cols=a.grid_cols, cell_cm=a.cell_cm,
                                   lookahead_cm=a.lookahead_cm, wheelbase_cm=a.wheelbase_cm,
                                   steer_limit=float(STEER_LIMIT), steer_gain=a.planner_steer_gain,
-                                  stop_cm=a.stop_cm, right_bias=a.right_bias)
+                                  stop_cm=a.stop_cm, right_bias=a.right_bias, course_weight=a.course_weight,
+                                  course_free_deg=a.course_free_deg)
             planner = DijkstraPlanner(dcfg)
             log("Dijkstra planner ON: network %s (%dx%d raw view) -> %dx%d grid (%.0f cm/cell), safety box %.0fx%.0f cm, "
                 "inflate %.1f cm" % (seg_path, seg_size[0], seg_size[1], dcfg.rows, dcfg.cols, dcfg.cell_cm,
@@ -1276,14 +1557,22 @@ def main():
             brain.hybrid = HybridArbiter(planner, straight_bias=a.straight_bias, align_tol_deg=a.hybrid_align_deg,
                                          mode=a.fusion, dijkstra_weight=a.dijkstra_weight,
                                          free_space_frac=a.free_space_frac,
-                                         temperature=float(meta.get("temperature", 1.0)), match=a.match)
-            log("BEHAVIOUR CLONING + DIJKSTRA (%s): %s%s; BC confidence temperature %.2f"
+                                         temperature=float(meta.get("temperature", 1.0)), match=a.match,
+                                         course_override=a.course_override, explore=a.explore,
+                                         explore_deg=a.explore_deg, lock_min_cm=a.lock_min_cm, lock_s=a.lock_s,
+                                         lock_turn_deg=a.lock_turn_deg,
+                                         path_wheelbase_cm=a.bc_path_wheelbase_cm)
+            if a.explore > 0:
+                log("EXPLORATION ON: p=%.2f per decision, +/-%.0f deg held ~1 s, only where the heading is clear"
+                    % (a.explore, a.explore_deg))
+            if a.driver == "rules": log("BEHAVIOUR CLONING + DIJKSTRA (%s): %s%s; BC confidence temperature %.2f"
                 % (a.fusion, a.model,
                    (", BC decides and steers when Dijkstra finds its choice safe (match: %s), otherwise "
                     "Dijkstra's own path is the fallback" % a.match) if a.fusion == "check" else
                    (", steering = %.0f%% Dijkstra + %.0f%% BC, Dijkstra alone on open floor (>= %.0f%% free) "
                     "or when the blend is unsafe" % (100 * a.dijkstra_weight, 100 - 100 * a.dijkstra_weight,
                                                      100 * a.free_space_frac)) if a.fusion == "blend" else
+                   (", " + brain.hybrid.label()) if a.fusion in ("lock", "mppi") else
                    ", BC picks the direction, Dijkstra vetoes", float(meta.get("temperature", 1.0))))
     armed = threading.Event()
     if not a.wait_go:
@@ -1322,10 +1611,19 @@ def main():
         rec_dec_f = open(os.path.join(rec.dir, "decisions.csv"), "w", newline="")
         rec_dec = _csv.writer(rec_dec_f)
         rec_dec.writerow(["frame_id", "state", "source", "bc_decision", "bc_steer", "dijkstra_decision",
-                          "dijkstra_steer", "final_decision", "final_steer", "v", "plan_blocked", "why"])
+                          "dijkstra_steer", "final_decision", "final_steer", "v", "plan_blocked", "why",
+                          "heading_deg", "explore_deg", "lock", "lock_release", "bc_path_clear_cm", "mppi_fit_deg",
+                          "pos_x_cm", "pos_y_cm"])
+
+        def _on_stuck(why):                                   # automatic penalty, see reward_scoring.py
+            if rec.active:
+                rec.mark("stuck")
+        brain.on_stuck = _on_stuck
         if stream:
             def _api_mark(q):
                 kind = q.get("kind")
+                if kind not in ("good", "bad"):
+                    return {"ok": False, "why": "kind must be good or bad"}
                 if not rec.active:
                     return {"ok": False, "why": "not recording yet - press GO first"}
                 n = rec.mark(kind)
@@ -1374,6 +1672,38 @@ def main():
         " (DRY RUN, motors off)" if a.dry_run else (" (STANDBY - waiting for GO)" if a.wait_go else "")
     ))
 
+    cam_heading = None
+    if planner is not None and hasattr(planner, "reset_course") and a.heading == "camera":
+        from camera_heading import CameraHeading
+        cam_heading = CameraHeading()
+        planner.external_heading = True
+        if not a.no_navigator:
+            from navigator import Navigator
+            brain.nav = Navigator()
+            if brain.hybrid is not None and getattr(brain.hybrid, "mppi", None) is not None:
+                brain.hybrid.mppi.nav = brain.nav
+                brain.hybrid.mppi.w_trail, brain.hybrid.mppi.w_course = a.trail_weight, 0.0
+            log("navigator ON: trail (10 cm cells, fades over 60 s), no finish direction assumed; "
+                "turns after a block go away from the trail")
+        if a.driver in ("rl", "rl-mppi"):
+            from rl_driver import RLDriver
+            brain.rl = RLDriver(a.rl_policy, planner, human=a.rl_human, speed=a.speed)
+            brain.rl.no_idle_cm = a.rl_no_idle_cm
+            brain.rl.no_reverse_cm = a.rl_no_reverse_cm
+            if a.driver == "rl-mppi":
+                from mppi import MPPI
+                brain.rl_mppi = MPPI(planner, wheelbase_cm=a.bc_path_wheelbase_cm, nav=brain.nav,
+                                     w_trail=a.trail_weight, w_course=0.0, w_away=a.away_weight)
+                log("MPPI-RL hybrid: RL proposes, MPPI refines (lookahead waypoint, rate cost, servo delay, "
+                    "sonar barrier), Dijkstra if no safe arc")
+                if net is not None and a.bc_weight > 0:
+                    log("BEHAVIOUR CLONING in the loop: %s - MPPI reference = %.0f%% RL + %.0f%% BC steering; "
+                        "MPPI samples around RL, BC, Dijkstra and its last plan" % (a.model, 100 * (1 - a.bc_weight),
+                                                                                   100 * a.bc_weight))
+            log("RL DRIVER ON: %s (%d actions, human flags: %s); sonar veto < %.0f cm, IR finish, Pico guard stay on"
+                % (a.rl_policy, len(brain.rl.actions), a.rl_human, a.stop_cm))
+        log("course heading from the CAMERA (image shift between frames)%s"
+            % ("; course rule OFF (--course-weight 0), heading shown only" if a.course_weight <= 0 else ""))
     period, ping_period = 1.0 / a.hz, 1.0 / a.ping_hz
     next_ping, last_n, fps, t_last, last_log = 0.0, -1, 0.0, time.time(), 0.0
     last_v, last_steer, last_plan_t = 0, 0, 0.0          # dead reckoning for the blind-spot memory
@@ -1395,6 +1725,30 @@ def main():
             s = max(0.0, float(s_raw) - a.sonar_offset_cm) if s_raw is not None else None
             reading = (s, sonar["angle"]) if fresh else None
             standby = a.wait_go and not armed.is_set()
+            if planner is not None and hasattr(planner, "reset_course") and (standby or not getattr(brain, "_course_set", False)):
+                planner.reset_course()                 # the course is the direction the car faces at GO
+                if cam_heading is not None:
+                    cam_heading.reset()
+                if getattr(brain, "nav", None) is not None:
+                    brain.nav.reset()
+                if getattr(brain, "rl", None) is not None:
+                    brain.rl.reset()
+                    if getattr(brain, "rl_mppi", None) is not None:
+                        brain.rl_mppi.reset()
+                brain._course_set = not standby
+            if cam_heading is not None and planner is not None:
+                hraw = cam.read_raw()[0]
+                # integrate only while the car is driving (people moving in view while it is stopped would
+                # add drift); in a dry run always, so the heading can be checked by turning the car by hand
+                cam_heading.update(frame if hraw is None else hraw, moving=a.dry_run or last_v != 0)
+                brain.heading = cam_heading.heading_deg            # unwrapped, for the recovery turn
+                # heading = camera turn since GO (+ = left); no finish direction is assumed
+                fin_heading = cam_heading.heading_deg
+                planner.heading_deg = (fin_heading + 180.0) % 360.0 - 180.0
+                if getattr(brain, "nav", None) is not None:
+                    nav_dt = t0 - getattr(brain, "_nav_t", t0)
+                    brain._nav_t = t0
+                    brain.nav.update(fin_heading, 0 if (a.dry_run or standby) else last_v, nav_dt, t0)
             drive = (not standby) and (brain.state == "DRIVE")
             if v5_enc is not None:                   # Dijkstra on robot_lab_v5 10-bin CNN (whole 16:9 raw view)
                 rawf = cam.read_raw()[0]
@@ -1451,6 +1805,7 @@ def main():
                     dt_plan, last_plan_t = (t0 - last_plan_t if last_plan_t else 0.0), t0
                     motion = None if (a.dry_run or standby) else (last_v, last_steer, dt_plan)
                     vis["plan"] = planner.plan(prob, reading, motion)
+                    vis["floor_edge"] = floor_edge(prob)
                     if stream:
                         sv = rawf.copy()
                         pr = cv2.resize(prob, (sv.shape[1], sv.shape[0]))
@@ -1513,7 +1868,14 @@ def main():
                                   d.bc_decision if d else "", "%.1f" % d.bc_steer if d else "",
                                   d.dijkstra_decision if d else "", "%.1f" % d.dj_steer if d else "",
                                   d.final_decision if d else "", send_steer, v,
-                                  bool(pl.blocked) if pl is not None else "", info.get("why", "")])
+                                  bool(pl.blocked) if pl is not None else "", info.get("why", ""),
+                                  "%.1f" % planner.heading_deg if hasattr(planner, "heading_deg") else "",
+                                  "%.0f" % d.explore if d else "",
+                                  d.lock if d else "", d.release if d else "",
+                                  "%.0f" % d.bc_clear_cm if d else "",
+                                  "%.1f" % d.fit_dev if d and d.source == "MPPI" else "",
+                                  "%.0f" % brain.nav.x if getattr(brain, "nav", None) is not None else "",
+                                  "%.0f" % brain.nav.y if getattr(brain, "nav", None) is not None else ""])
             # move the sonar servo (not more often than every 0.25 s, except during CHECK / SETTLE)
             if can_look and look != servo["angle"] and (t0 - servo["t"] > 0.25 or info["state"] in ("CHECK", "SETTLE")):
                 servo["angle"], servo["t"] = look, time.time()
@@ -1528,11 +1890,13 @@ def main():
                 stream.push(img, frame)
             if now - last_log > 1.0:
                 last_log = now
-                log("%-7s v=%3d steer=%+3d  %s  sonar=%s@%+d  patch=%.1f%s  %.0ffps"
+                log("%-7s v=%3d steer=%+3d  %s  sonar=%s@%+d  patch=%.1f%s  %.0ffps%s"
                     % (info["state"], v, steer, info.get("src") or "free L%.2f C%.2f R%.2f"
                        % (info["left"], info["centre"], info["right"]),
                        "--" if s is None else "%.0f" % s, servo["angle"], vis["patch_dev"],
-                       "" if vis["patch_ok"] else "(BAD)", fps))
+                       "" if vis["patch_ok"] else "(BAD)", fps,
+                       ("  course %+.0f" % planner.heading_deg if hasattr(planner, "heading_deg") else "")
+                       + ("  pos %+.0f,%+.0f cm" % (brain.nav.x, brain.nav.y) if getattr(brain, "nav", None) is not None else "")))
             time.sleep(max(0.0, period - (time.time() - t0)))
     except KeyboardInterrupt:
         pass

@@ -1,0 +1,58 @@
+{
+  "input": {
+    "width": 160,
+    "height": 60,
+    "channels": "BGR",
+    "scale": "1/255",
+    "source_crop": "none: whole sensor view scaled down (--raw-view)"
+  },
+  "arch": "mnv2",
+  "pretrained": true,
+  "init_from": "models/bc_rl1",
+  "view": "raw",
+  "outputs": [
+    "logit_right",
+    "logit_straight",
+    "logit_left",
+    "logit_blocked"
+  ],
+  "region": "MIXED",
+  "label_shift": 2,
+  "block_cm": 25,
+  "best_epoch": 9,
+  "temperature": 2.5500000000000016,
+  "reward_weighted": true,
+  "root": "/home/hriday/car_dataset_raw1",
+  "frames": {
+    "train": 21721,
+    "val": 2671,
+    "test": 2357
+  },
+  "test": {
+    "loss": 1.5730624198913574,
+    "steer_acc": 0.7335390946502057,
+    "blocked_acc": 0.7204072974119644,
+    "blocked_recall": 0.7985781990521327,
+    "blocked_precision": 0.5795356835769562,
+    "blocked_balanced": 0.7376896282768926,
+    "confusion": [
+      [
+        300,
+        41,
+        48
+      ],
+      [
+        55,
+        142,
+        72
+      ],
+      [
+        28,
+        15,
+        271
+      ]
+    ]
+  },
+  "created": "2026-12-15 16:44:29",
+  "note": "view set to raw by hand: two sessions (115143, 121747) were copied before their meta.json existed, so train.py could not confirm their view; every session in the dataset is a raw-view recording"
+}

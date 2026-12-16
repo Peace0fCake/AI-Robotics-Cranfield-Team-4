@@ -77,6 +77,12 @@ class DijkstraConfig:
     stop_cm: float = 22.0
     right_bias: float = 0.0
     side_hysteresis: float = 2.5      # score bonus for staying on the committed avoidance side (stops L<->R flips)
+    # Course memory (anti-circling): the car's heading relative to where it faced at GO is tracked by
+    # dead reckoning (speed_scale_cm_s, wheelbase_cm). Once it has turned more than course_free_deg
+    # away, goals that steer back towards the course score higher, growing to course_weight at
+    # course_free_deg + 90 deg; the side commitment is dropped if it keeps turning the car away.
+    course_weight: float = 6.0        # 0 = off
+    course_free_deg: float = 45.0
 
 
 class DijkstraPlanner:
@@ -91,6 +97,7 @@ class DijkstraPlanner:
         self._mem_xy = np.empty((0, 2), np.float32)   # remembered obstacles (x right, z ahead of box) cm
         self._mem_w = np.empty((0,), np.float32)
         self._commit_side = 0                         # +1 = committed left, -1 = committed right, 0 = neutral
+        self.heading_deg = 0.0                        # car heading vs the start (+ = turned left), dead reckoning
         rr = np.arange(self.cfg.rows, dtype=np.float32)[:, None]
         cc = np.arange(self.cfg.cols, dtype=np.float32)[None, :]
         self._grid_z_cm = (self.cfg.rows - 1.0 - rr) * float(self.cfg.cell_cm)
@@ -98,6 +105,28 @@ class DijkstraPlanner:
         self._build_maps()
 
     # ------------------------------------------------------------------ blind-spot memory
+    def reset_course(self):
+        """Take the car's current heading as the course direction (call at GO)."""
+        self.heading_deg = 0.0
+
+    def _track_heading(self, motion):
+        """Dead-reckoned heading change from the last command (same model as the obstacle memory);
+        reversing with the wheels turned rotates the car the other way, which the signed distance gives."""
+        if motion is None or getattr(self, "external_heading", False):
+            return                       # external_heading: heading_deg is set from outside (camera_heading.py)
+        v_cmd, steer_deg, dt = motion
+        dt = max(0.0, min(float(dt), 0.25))
+        ds = float(v_cmd) * self.cfg.speed_scale_cm_s * dt
+        dth = math.degrees(ds * math.tan(math.radians(float(steer_deg))) / max(5.0, self.cfg.wheelbase_cm))
+        self.heading_deg = (self.heading_deg + dth + 180.0) % 360.0 - 180.0
+
+    def course_pull(self):
+        """0..1: how strongly the course rule acts (0 within course_free_deg of the start heading)."""
+        cfg = self.cfg
+        if cfg.course_weight <= 0:
+            return 0.0
+        return float(np.clip((abs(self.heading_deg) - cfg.course_free_deg) / 90.0, 0.0, 1.0))
+
     def reset_memory(self):
         """Forget remembered obstacles and side commitment (call on REVERSE / CHECK / STANDBY)."""
         self._mem_xy = np.empty((0, 2), np.float32)
@@ -338,6 +367,7 @@ class DijkstraPlanner:
         cfg = self.cfg
         rows, cols = cfg.rows, cfg.cols
         start = (rows - 1, cols // 2)
+        self._track_heading(motion)
         mem_occ = self._update_memory(occ, floor, sonar, motion, fov=seen)
         occ_s, sonar_occ = inject_sonar(occ | mem_occ, sonar, rows, cols, cfg.cell_cm, cfg.stop_cm, sonar_max_cm)
         infl, clear, cost = self.costmap(occ_s, g, seen, blind_cm=blind_cm, unknown_cost=unknown_cost)
@@ -371,6 +401,15 @@ class DijkstraPlanner:
                 score = (cfg.depth_weight * depth + cfg.clearance_weight * clr
                          - cfg.cost_weight * extra_cost
                          - cfg.centre_weight * np.abs(cc - start[1]) + cfg.right_bias * 6 * (cc > start[1]))
+                k = self.course_pull()
+                if k > 0.0:
+                    # anti-circling: prefer goals whose bearing turns the car back towards the course
+                    # (the course lies at -heading in the car's frame, clipped to what can be steered)
+                    bear = np.degrees(np.arctan2(-(cc - start[1]).astype(np.float32), np.maximum(depth, 0.5)))
+                    want = float(np.clip(-self.heading_deg, -35.0, 35.0))
+                    score = score - cfg.course_weight * k * np.abs(bear - want) / 35.0
+                    if k > 0.5 and self._commit_side == (1 if self.heading_deg > 0 else -1):
+                        self._commit_side = 0          # the committed side is what is turning it away
                 if self._commit_side != 0 and cfg.side_hysteresis > 0.0:
                     same = (cc < start[1]) if self._commit_side > 0 else (cc > start[1])
                     opp = (cc > start[1]) if self._commit_side > 0 else (cc < start[1])
@@ -401,6 +440,7 @@ class DijkstraPlanner:
             sonar_occ=sonar_occ, floor_grid=floor, black_grid=np.zeros_like(occ), fov_grid=seen,
             costmap=cost)
         res.extra.update(planner=planner_name, reachable=float(reach.sum()), unsure=float(unsure.sum()),
+                         heading_deg=float(self.heading_deg), course_pull=float(self.course_pull()),
                          memory=float(mem_occ.sum()),
                          z_origin_cm=float(self.fp.front if z_origin_cm is None else z_origin_cm),
                          path_cost=float(dist[goal]) if goal is not None and np.isfinite(dist[goal]) else -1.0)

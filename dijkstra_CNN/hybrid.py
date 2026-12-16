@@ -107,7 +107,7 @@ def free_space(plan, cfg, reach_cm=100.0, half_angle_deg=30.0):
 
 
 def steer_to_bearing(steer_deg, lookahead_cm=40.0, wheelbase_cm=14.0, gain=1.25):
-    """Inverse of Pure Pursuit (planner_common.pure_pursuit_steer): the bearing (deg, + = left) of the
+    """Inverse of Pure Pursuit (path_planner.pure_pursuit_steer): the bearing (deg, + = left) of the
     look-ahead point that would make the planner steer `steer_deg`. Lets BC's steering angle be
     compared with, and handed to, the planner as a heading."""
     t = math.tan(math.radians(steer_deg / gain)) * lookahead_cm / (2.0 * wheelbase_cm)
@@ -143,6 +143,46 @@ def heading_clear(plan, steer_deg, cfg):
     return ray_clear(plan.inflated_occ, start, b, first_seen + 40.0 / cfg.cell_cm)
 
 
+BC_PATH_WHEELBASE_CM = 45.0
+# effective wheelbase for drawing BC's path: measured with the camera heading on 4 self-learning runs
+# (2026-11-14), forward at speed 30-36: steering +/-22 deg turned on a ~120-130 cm radius (effective
+# wheelbase ~50 cm), +/-26 deg on ~45-65 cm (~21-32 cm). The geometric 15 cm wheelbase turns far
+# tighter than the car does (the wheels scrub). Assumes the 0.72 cm/s per motor % speed scale.
+
+
+def bc_path(planner, steer_deg, plan=None, length_cm=80.0, step_cm=2.5, wheelbase_cm=BC_PATH_WHEELBASE_CM):
+    """The path BC's steering angle predicts: where the front of the safety box goes if the car keeps
+    that steering (kinematic bicycle model, rear axle half a wheelbase behind the camera). Returns
+    (cells, hit): grid cells (row, col floats, the planner's grid) and the index of the first cell inside
+    an inflated obstacle on `plan`'s map (None = the path stays clear). wheelbase_cm is the EFFECTIVE
+    wheelbase measured on the car (BC_PATH_WHEELBASE_CM), not the geometric one."""
+    cfg, fp = planner.cfg, planner.fp
+    rows, cols, cell = cfg.rows, cfg.cols, float(cfg.cell_cm)
+    L = max(5.0, float(wheelbase_cm if wheelbase_cm else cfg.wheelbase_cm))
+    k = math.tan(math.radians(float(np.clip(steer_deg, -STEER_LIMIT, STEER_LIMIT)))) / L   # + = left
+    z_rear = -L / 2.0
+    d = fp.front - z_rear                                  # rear axle -> front of the box
+    infl = getattr(plan, "inflated_occ", None) if plan is not None else None
+    pts, hit = [], None
+    for i in range(int(length_cm / step_cm) + 1):
+        sd = i * step_cm
+        if abs(k) < 1e-6:
+            th, xr, zr = 0.0, 0.0, z_rear + sd
+        else:
+            th = k * sd
+            xr, zr = -(1.0 - math.cos(th)) / k, z_rear + math.sin(th) / k
+        xb, zb = xr - d * math.sin(th), zr + d * math.cos(th)          # X right, Z forward (camera)
+        c = xb / cell + cols / 2.0 - 0.5
+        r = rows - 1 - (zb - fp.front) / cell
+        if not (-0.5 <= c <= cols - 0.5 and -0.5 <= r <= rows - 0.5):
+            break
+        pts.append((r, c))
+        if hit is None and infl is not None and infl[min(rows - 1, max(0, int(round(r)))),
+                                                     min(cols - 1, max(0, int(round(c))))]:
+            hit = len(pts) - 1
+    return pts, hit
+
+
 def steer_class(steer_deg, deadband=10.0):
     """-35..35 degrees -> 0 right / 1 straight / 2 left (train.py's class order)."""
     return 1 if abs(steer_deg) < deadband else (2 if steer_deg > 0 else 0)
@@ -150,11 +190,16 @@ def steer_class(steer_deg, deadband=10.0):
 
 SOURCES = ("BC", "BC direction, Dijkstra path", "Dijkstra override",       # gate mode (+ "BC" in check)
            "Dijkstra fallback",                                               # check mode
+           "Dijkstra, back to course",                                        # anti-circling (gate/check)
            "blend", "Dijkstra, blend unsafe", "Dijkstra, open floor",         # blend mode
+           "BC pick, locked", "Dijkstra pick, locked", "locked path",        # lock mode
+           "MPPI", "Dijkstra, MPPI unsafe",                                   # mppi mode
            "blocked")
-SHORT = {"BC": "BC", "BC direction, Dijkstra path": "BC dir+path", "Dijkstra override": "override",
+SHORT = {"MPPI": "MPPI", "Dijkstra, MPPI unsafe": "MPPI unsafe", "BC pick, locked": "BC lock", "Dijkstra pick, locked": "Dijkstra lock", "locked path": "locked",
+         "BC": "BC", "BC direction, Dijkstra path": "BC dir+path", "Dijkstra override": "override",
          "blend": "blend", "Dijkstra, blend unsafe": "blend unsafe", "Dijkstra, open floor": "open floor",
-         "blocked": "blocked", "Dijkstra fallback": "fallback"}
+         "blocked": "blocked", "Dijkstra fallback": "fallback",
+         "Dijkstra, back to course": "back to course"}
 
 
 @dataclass
@@ -168,6 +213,13 @@ class Decision:
     dj_steer: float = 0.0        # Dijkstra's own steering angle (0 when blocked)
     dj_blocked: bool = False
     free: float = 0.0            # free share of the cone ahead (free_space)
+    explore: float = 0.0         # exploration offset added to the steering (deg, 0 = none)
+    lock: str = ""               # lock mode: "<who picked> <side>" of the path being followed, "" = none
+    release: str = ""            # lock mode: why the previous lock was let go (on the frame it happened)
+    bc_path: list = field(default_factory=list)   # BC's predicted path (bc_path), grid cells
+    bc_hit: object = None        # index in bc_path where it first enters an obstacle (None = clear)
+    bc_clear_cm: float = 0.0     # how far along BC's predicted path it stays clear
+    fit_dev: float = 0.0         # mppi mode: mean |MPPI steering - BC steering| over the horizon (deg)
 
     # the three decision columns, as words: what BC wanted, what Dijkstra wanted, what the car does
     @property
@@ -183,21 +235,53 @@ class Decision:
         return "stop" if self.source == "blocked" else CLASS_NAMES[steer_class(self.steer)]
 
     def columns(self):
-        return "BC %s %+.0f | Dijkstra %s %+.0f | final %s %+.0f (%s)" % (
-            self.bc_decision, self.bc_steer, self.dijkstra_decision, self.dj_steer,
-            self.final_decision, self.steer, SHORT[self.source])
+        return "BC %s %+.0f%s | Dijkstra %s %+.0f | final %s %+.0f (%s%s%s)" % (
+            self.bc_decision, self.bc_steer,
+            (" path clear %.0fcm" % self.bc_clear_cm) if self.bc_path else "",
+            self.dijkstra_decision, self.dj_steer,
+            self.final_decision, self.steer, SHORT[self.source],
+            ", explore %+.0f" % self.explore if self.explore else "",
+            ", lock %s" % self.lock if self.lock else "") + (
+            " fit %.0f" % self.fit_dev if self.source == "MPPI" else "")
 
 
 class HybridArbiter:
     """decide(nn, plan) once per frame; keeps running totals of who steered."""
 
     def __init__(self, planner, straight_bias=0.10, align_tol_deg=15.0, mode="gate", dijkstra_weight=0.75,
-                 free_space_frac=0.5, free_space_depth_cm=60.0, temperature=1.0, match="safe"):
-        if mode not in ("check", "blend", "gate"):
-            raise ValueError("mode must be 'check', 'blend' or 'gate'")
+                 free_space_frac=0.5, free_space_depth_cm=60.0, temperature=1.0, match="safe",
+                 course_override=0.75, explore=0.0, explore_deg=12.0, explore_frames=10, seed=None,
+                 lock_min_cm=45.0, lock_s=1.8, lock_turn_deg=60.0, lock_window_deg=20.0,
+                 path_wheelbase_cm=BC_PATH_WHEELBASE_CM, nav=None, trail_weight=1.5, course_weight=0.0):
+        self.path_wheelbase_cm = float(path_wheelbase_cm)
+        if mode not in ("check", "blend", "gate", "lock", "mppi"):
+            raise ValueError("mode must be 'check', 'blend', 'gate', 'lock' or 'mppi'")
+        self.mppi = None
+        if mode == "mppi":
+            from mppi import MPPI
+            self.mppi = MPPI(planner, wheelbase_cm=path_wheelbase_cm, seed=seed, nav=nav,
+                             w_trail=trail_weight, w_course=course_weight)
+        # lock mode: once a Dijkstra path at least lock_min_cm long is chosen (BC picks which side),
+        # follow it - kept as a direction relative to the course heading, re-found each frame within
+        # +/-lock_window_deg - until it is shorter than lock_min_cm / blocked, lock_s has passed, or the
+        # car has turned lock_turn_deg since locking. Short paths: gate mode decides.
+        self.lock_min_cm, self.lock_s = float(lock_min_cm), float(lock_s)
+        self.lock_turn_deg, self.lock_window_deg = float(lock_turn_deg), float(lock_window_deg)
+        self._lock = None              # dict(world_deg, side, by, t0, h0) while locked
+        self.last_release = ""
         if match not in ("safe", "direction"):
             raise ValueError("match must be 'safe' or 'direction'")
         self.match = match
+        # anti-circling: when the planner's course pull (0..1, see DijkstraPlanner.course_pull) is at
+        # least this and BC would turn the car further away from the course, Dijkstra steers
+        self.course_override = float(course_override)
+        # exploration for self-learning runs: with probability `explore` per decision (when none is
+        # running) start a +/-explore_deg steering offset held for explore_frames decisions, applied
+        # only while the offset heading is clear on the planner's map
+        import random as _random
+        self.explore_p, self.explore_deg, self.explore_frames = float(explore), float(explore_deg), int(explore_frames)
+        self._rng = _random.Random(seed)
+        self._exp_left, self._exp_off = 0, 0.0
         self.planner = planner
         self.straight_bias = straight_bias
         self.align_tol_deg = align_tol_deg
@@ -208,13 +292,98 @@ class HybridArbiter:
         self.temperature = float(temperature or 1.0)
         self.counts = {k: 0 for k in SOURCES}
 
-    def decide(self, nn, plan):
+    # ------------------------------------------------------------------ lock mode
+    def _path_cm(self, path):
+        cell = self.planner.cfg.cell_cm
+        return sum(math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1])
+                   for i in range(len(path) - 1)) * cell
+
+    def _heading(self):
+        return float(getattr(self.planner, "heading_deg", 0.0))
+
+    def release_lock(self, why):
+        if self._lock is not None:
+            self._lock, self.last_release = None, why
+
+    def _decide_lock(self, cls, prop, plan, t):
+        """Follow the locked path if it still holds; otherwise lock a new one (BC picks the side)."""
+        cfg, dj = self.planner.cfg, float(plan.steer_deg)
+        release = ""
+        lk = self._lock
+        if lk is not None:
+            h = self._heading()
+            turned = abs(((h - lk["h0"]) + 180.0) % 360.0 - 180.0)
+            if t - lk["t0"] >= self.lock_s:
+                release = "time"
+            elif turned >= self.lock_turn_deg:
+                release = "turned"
+            else:
+                tgt = float(np.clip(((lk["world"] - h) + 180.0) % 360.0 - 180.0, -80.0, 80.0))
+                got = self.planner.plan_in_sector(plan, tgt - self.lock_window_deg, tgt + self.lock_window_deg,
+                                                  target_deg=tgt)
+                if got is not None and self._path_cm(got[1]) >= self.lock_min_cm:
+                    return Decision(got[0], "locked path", cls, prop, got[1], float(got[3]), dj,
+                                    lock="%s %s" % (lk["by"], CLASS_NAMES[lk["side"]]))
+                release = "path gone"
+            self._lock, self.last_release = None, release
+
+        def lock_on(got, by, side):
+            r0, c0 = plan.start
+            goal = got[2]
+            gb = math.degrees(math.atan2(-(goal[1] - c0), max(r0 - goal[0], 0.5)))
+            self._lock = {"world": self._heading() + gb, "side": side, "by": by, "t0": t, "h0": self._heading()}
+            src = "BC pick, locked" if by == "BC" else "Dijkstra pick, locked"
+            return Decision(got[0], src, cls, prop, got[1], float(got[3]), dj,
+                            lock="%s %s" % (by, CLASS_NAMES[side]), release=release)
+
+        # the side BC picks - unless the course rule says BC is turning the car further away
+        away = False
+        if hasattr(self.planner, "course_pull") and self.planner.course_pull() >= self.course_override:
+            h = self._heading()
+            away = (cls == 2 and h > 0) or (cls == 0 and h < 0)
+        if not away:
+            lo, hi = SECTORS[cls]
+            target = steer_to_bearing(prop, cfg.lookahead_cm, cfg.wheelbase_cm, cfg.steer_gain)
+            got = self.planner.plan_in_sector(plan, lo, hi, target_deg=float(np.clip(target, lo, hi)))
+            if got is not None and self._path_cm(got[1]) >= self.lock_min_cm:
+                return lock_on(got, "BC", cls)
+        # BC's side has no long path: lock Dijkstra's own best path if it is long enough
+        if len(plan.path) >= 2 and self._path_cm(plan.path) >= self.lock_min_cm and plan.goal is not None:
+            return lock_on((dj, list(plan.path), plan.goal, float(plan.max_depth_cm)), "Dijkstra", steer_class(dj))
+        return None                                    # no path long enough to lock: gate mode decides
+
+    def decide(self, nn, plan, t=None, may_lock=True):
         """nn = (P right, P straight, P left, P blocked) from the BC network; plan = the Dijkstra
-        planner's PlanResult for the same frame."""
+        planner's PlanResult for the same frame; t = time in seconds (lock mode; default: now);
+        may_lock=False (lock mode) while the car is not driving forward: any lock is let go and
+        nothing new is locked (gate mode decides)."""
+        import time as _time
+        t = _time.monotonic() if t is None else float(t)
         p_r, p_s, p_l = calibrate(*nn[:3], temperature=self.temperature)    # BC's P(blocked) is not used
         prop = bc_steer(p_r, p_s, p_l, self.straight_bias)
         cls = steer_class(prop)
-        if plan is None or plan.blocked:
+        d = None
+        if self.mode == "mppi":
+            if not may_lock:
+                self.mppi.reset()                      # reversing / checking: start fresh from BC next time
+            if plan is not None and not plan.blocked:
+                st, cells, info = self.mppi.solve(plan, prop, float(plan.steer_deg))
+                dj = float(plan.steer_deg)
+                if info["collides"]:
+                    d = Decision(dj, "Dijkstra, MPPI unsafe", cls, prop, list(plan.path), float(plan.max_depth_cm), dj)
+                    self.mppi.reset()
+                else:
+                    d = Decision(st, "MPPI", cls, prop, cells, info["clear_cm"], dj, fit_dev=info["dev_from_bc"])
+        if self.mode == "lock":
+            if not may_lock:
+                self.release_lock("stopped")
+            elif plan is None or plan.blocked:
+                self.release_lock("blocked")
+            else:
+                d = self._decide_lock(cls, prop, plan, t)
+        if d is not None:
+            pass
+        elif plan is None or plan.blocked:
             d = Decision(0.0, "blocked", cls, prop, dj_blocked=True)
         elif self.mode == "check":
             cfg = self.planner.cfg
@@ -268,20 +437,57 @@ class HybridArbiter:
             else:
                 d = Decision(float(plan.steer_deg), "Dijkstra override", cls, prop,
                              list(plan.path), float(plan.max_depth_cm), float(plan.steer_deg))
+        if self.mode == "lock" and not d.release and d.source not in ("locked path",):
+            d.release, self.last_release = self.last_release, ""
+        if (d.source not in ("blocked", "BC pick, locked", "Dijkstra pick, locked", "locked path", "MPPI",
+                             "Dijkstra, MPPI unsafe")
+                and self.mode in ("gate", "check", "lock") and d.source not in ("Dijkstra override", "Dijkstra fallback")
+                and hasattr(self.planner, "course_pull") and self.planner.course_pull() >= self.course_override):
+            h = self.planner.heading_deg
+            away = (cls == 2 and h > 0) or (cls == 0 and h < 0)      # BC turning further from the course
+            if away:
+                d = Decision(float(plan.steer_deg), "Dijkstra, back to course", cls, prop,
+                             list(plan.path), float(plan.max_depth_cm), float(plan.steer_deg))
+        if self.explore_p > 0 and d.source not in ("blocked", "locked path", "BC pick, locked", "Dijkstra pick, locked",
+                                                   "MPPI", "Dijkstra, MPPI unsafe"):
+            if self._exp_left <= 0 and self._rng.random() < self.explore_p:
+                self._exp_left = self.explore_frames
+                self._exp_off = self._rng.choice((-1.0, 1.0)) * self.explore_deg
+            if self._exp_left > 0:
+                self._exp_left -= 1
+                s2 = float(np.clip(d.steer + self._exp_off, -STEER_LIMIT, STEER_LIMIT))
+                if heading_clear(plan, s2, self.planner.cfg):
+                    d.steer, d.explore = s2, self._exp_off
+                else:
+                    self._exp_left = 0                  # not safe: stop this exploration
+        if plan is not None and hasattr(self.planner, "fp"):
+            d.bc_path, d.bc_hit = bc_path(self.planner, prop, plan, wheelbase_cm=self.path_wheelbase_cm)
+            d.bc_clear_cm = 2.5 * (d.bc_hit if d.bc_hit is not None else max(0, len(d.bc_path) - 1))
         self.counts[d.source] += 1
         return d
 
     def summary(self):
         """Running shares of who steered, e.g. 'blend 70% | blend unsafe 10% | blocked 20%'."""
         n = max(1, sum(self.counts.values()))
-        keys = {"check": ("BC", "Dijkstra fallback", "blocked"),
+        keys = {"check": ("BC", "Dijkstra fallback", "Dijkstra, back to course", "blocked"),
                 "blend": ("blend", "Dijkstra, open floor", "Dijkstra, blend unsafe", "blocked"),
-                "gate": ("BC", "BC direction, Dijkstra path", "Dijkstra override", "blocked")}[self.mode]
+                "gate": ("BC", "BC direction, Dijkstra path", "Dijkstra override", "Dijkstra, back to course",
+                         "blocked"),
+                "mppi": ("MPPI", "Dijkstra, MPPI unsafe", "blocked"),
+                "lock": ("BC pick, locked", "Dijkstra pick, locked", "locked path", "BC",
+                         "BC direction, Dijkstra path", "Dijkstra override", "Dijkstra, back to course",
+                         "blocked")}[self.mode]
         return " | ".join("%s %.0f%%" % (SHORT[k], 100 * self.counts[k] / n) for k in keys)
 
     def label(self):
         if self.mode == "check":
             return "BC decides, Dijkstra checks (match: %s)" % self.match
+        if self.mode == "mppi":
+            return "MPPI from BC's path: %d samples x %d steps of %.0f cm, effective wheelbase %.0f cm" % (
+                self.mppi.K, self.mppi.H, self.mppi.step, self.mppi.L)
+        if self.mode == "lock":
+            return "BC picks a Dijkstra path >= %.0f cm and locks it (%.1f s / %.0f deg)" % (
+                self.lock_min_cm, self.lock_s, self.lock_turn_deg)
         return ("BC+Dijkstra blend D%d:BC%d" % (round(100 * self.w), round(100 * (1 - self.w)))
                 if self.mode == "blend" else "BC+Dijkstra gate")
 
@@ -290,9 +496,34 @@ def draw_decision(img, planner, d):
     """Path the decision rests on: green when BC's input was used, orange when Dijkstra overrode it."""
     import cv2
     h, w = img.shape[:2]
-    col = (0, 140, 255) if d.source in ("Dijkstra override", "Dijkstra fallback", "Dijkstra, blend unsafe", "Dijkstra, open floor") else (0, 220, 0)
+    col = (255, 160, 0) if d.source in ("BC pick, locked", "locked path") else \
+        (0, 140, 255) if d.source in ("Dijkstra override", "Dijkstra pick, locked", "Dijkstra, MPPI unsafe", "Dijkstra fallback", "Dijkstra, back to course", "Dijkstra, blend unsafe", "Dijkstra, open floor") else (0, 220, 0)
     pts = [planner.cell_to_pixel(r, c, w, h) for r, c in d.path]
     pts = [p for p in pts if p is not None and 0 <= p[0] < w and 0 <= p[1] < h]
     if len(pts) >= 2:
         cv2.polylines(img, [np.round(np.array(pts)).astype(np.int32)], False, col, 2, cv2.LINE_AA)
+    return img
+
+
+BC_PATH_COL, BC_HIT_COL = (255, 120, 0), (40, 40, 255)        # BGR: blue clear part, red after a hit
+
+
+def bc_path_segments(d):
+    """(clear part, part after the first obstacle) of BC's predicted path, as grid cells."""
+    if not d.bc_path:
+        return [], []
+    if d.bc_hit is None:
+        return list(d.bc_path), []
+    return list(d.bc_path[:d.bc_hit + 1]), list(d.bc_path[d.bc_hit:])
+
+
+def draw_bc_path(img, planner, d, thickness=2):
+    """BC's predicted path on the camera image: blue while clear, red from where it hits an obstacle."""
+    import cv2
+    h, w = img.shape[:2]
+    for seg, col in zip(bc_path_segments(d), (BC_PATH_COL, BC_HIT_COL)):
+        pts = [planner.cell_to_pixel(r, c, w, h) for r, c in seg]
+        pts = [p for p in pts if p is not None and 0 <= p[0] < w and 0 <= p[1] < h]
+        if len(pts) >= 2:
+            cv2.polylines(img, [np.round(np.array(pts)).astype(np.int32)], False, col, thickness, cv2.LINE_AA)
     return img

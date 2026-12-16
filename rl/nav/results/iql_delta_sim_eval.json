@@ -1,0 +1,28 @@
+{
+ "iql": {
+  "episodes": 200,
+  "success_rate": 0.44,
+  "collision_rate": 0.545,
+  "timeout_rate": 0.015,
+  "time_to_finish_median_s": 14.600000000000072,
+  "return_mean": 8.527374658091396,
+  "progress_mean_m": 0.6843440579373814,
+  "steer_change_mean_deg": 4.976355948408687,
+  "lock_to_lock_jumps_per_episode": 0.0,
+  "min_clearance_human_median_m": 0.1516081976688416,
+  "min_clearance_other_median_m": 0.039133670718900684
+ },
+ "dqn_start": {
+  "episodes": 200,
+  "success_rate": 0.485,
+  "collision_rate": 0.505,
+  "timeout_rate": 0.01,
+  "time_to_finish_median_s": 16.200000000000095,
+  "return_mean": 9.007133323869244,
+  "progress_mean_m": 0.6885968330459608,
+  "steer_change_mean_deg": 5.299288488322385,
+  "lock_to_lock_jumps_per_episode": 0.025,
+  "min_clearance_human_median_m": 0.15546228012965796,
+  "min_clearance_other_median_m": 0.0346157625084727
+ }
+}

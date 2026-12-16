@@ -1,0 +1,57 @@
+{
+ "clean": {
+  "floor_iou": 0.8812933785459482,
+  "obstacle_iou": 0.9867621586089879,
+  "obstacle_missed": 0.006150608724121634
+ },
+ "brighter x1.5": {
+  "floor_iou": 0.8684330439678767,
+  "obstacle_iou": 0.9851491116855207,
+  "obstacle_missed": 0.007546344090847884
+ },
+ "darker x0.6": {
+  "floor_iou": 0.8751811838715545,
+  "obstacle_iou": 0.9860677707647202,
+  "obstacle_missed": 0.006314308119225966
+ },
+ "very dim x0.35": {
+  "floor_iou": 0.8529120289364955,
+  "obstacle_iou": 0.9836627319996251,
+  "obstacle_missed": 0.006063808440023974
+ },
+ "warm light (lamp)": {
+  "floor_iou": 0.8777571787338894,
+  "obstacle_iou": 0.9864897639759116,
+  "obstacle_missed": 0.005274684944672245
+ },
+ "cool light (daylight)": {
+  "floor_iou": 0.8755402588531791,
+  "obstacle_iou": 0.9861592726455981,
+  "obstacle_missed": 0.005930802681501705
+ },
+ "low contrast": {
+  "floor_iou": 0.8474396376227402,
+  "obstacle_iou": 0.9828044714649932,
+  "obstacle_missed": 0.007641065313418334
+ },
+ "hard shadow, left half": {
+  "floor_iou": 0.8536459554513481,
+  "obstacle_iou": 0.9836829760662301,
+  "obstacle_missed": 0.006441703212996676
+ },
+ "shadow band across floor": {
+  "floor_iou": 0.4917248934154429,
+  "obstacle_iou": 0.946108055115285,
+  "obstacle_missed": 0.005306368698563406
+ },
+ "glare spot": {
+  "floor_iou": 0.8461859894199547,
+  "obstacle_iou": 0.9826778966549576,
+  "obstacle_missed": 0.007567466593441991
+ },
+ "sensor noise": {
+  "floor_iou": 0.860867298423767,
+  "obstacle_iou": 0.9846560799891017,
+  "obstacle_missed": 0.00524597154270838
+ }
+}

@@ -1,5 +1,8 @@
 # Dijkstra + `robot_lab_v5` CNN Path Planning (`dijkstra_CNN`)
 
+> **The four methods tried, how to run each and their results: [`methods/`](methods/README.md).** Final method: behaviour cloning + RL + MPPI, 6 of 10 real runs crossed the line.
+
+
 Autonomous vision + sonar obstacle avoidance for the **Adeept Smart RC Car Kit** (Raspberry Pi 5 + Camera Module 3 + Raspberry Pi Pico + HC-SR04 servo-mounted ultrasonic sonar + 3 downward IR line sensors).
 
 This folder builds on the `hriday` Dijkstra planner (`dijkstra_planner.py`) and upgrades it to consume **`robot_lab_v5`'s 10-bin obstacle/free-floor CNN** (`models/v5/encoder_heads.onnx` + `encoder_meta.json`, kept completely unmodified) with calibrated physical measurements from `adeept6`, physical gap-width filtering, balanced camera/sonar fusion, smooth stall-free Ackermann steering, and a `STANDBY` live stream (`:8080`).
@@ -259,3 +262,288 @@ python3 train.py --root ~/car_dataset_raw1 --reward --init-from models/bc_r2 --e
 `--init-from` fine-tunes the current steering network on all sessions (manual + self-learning);
 self-learning frames are labelled with the car's own command, without the 0.2 s human
 reaction shift. Then copy `models/bc_rl1` to the Pi and use it for the next round.
+
+### 9.1 Round 2 additions: anti-circling, exploration, advantage weighting
+
+- **Anti-circling (course memory; OFF by default since round 2, `--course-weight 6` to turn on).** On the round-2 runs the dead-reckoned heading drifted by 1-2 full turns per run (full-lock turns at speed 30 scrub, so the car moves less than the model assumes); the heading now comes from the camera instead (`camera_heading.py`, `--heading camera`, default): the sideways image shift between frames of the upper part of the view. On 4 recorded runs that crossed it read -61..+66 deg at the line in three (believable) and +187 in a long circling run (possibly drift). Check on the car before turning the rule on: `--dry-run`, press GO, turn the car by hand 90 deg and 180 deg; the console `course` should read about +/-90 and 180. The planner tracks the car's heading relative
+  to where it faced at GO by dead reckoning (`speed_scale_cm_s` 0.72 cm/s per motor %, wheelbase
+  15 cm; shown as `course +NN` in the console). Beyond `--course-free-deg` (45) Dijkstra's goal
+  choice prefers goals that turn the car back towards the course (`--course-weight` 6, full at
+  135 deg), and its side commitment is dropped if it keeps turning the car away. When the car faces
+  more than about 110 deg away (`--course-override` 0.75) and BC would turn it further away,
+  Dijkstra steers (`back to course`). Check once: turn the car by hand ~90 deg during a dry run;
+  `course` should read about +/-90 (if not, the dead-reckoning speed scale needs adjusting).
+- **Exploration (`--explore 0.05`, recording runs only).** Occasionally adds a +/-12 deg steering
+  offset for ~1 s, only where that heading is clear on the map, so V/X marks can show whether a
+  different move would have been better. Logged in `decisions.csv` (`explore_deg`), with the
+  heading (`heading_deg`).
+- **Advantage weighting** (`reward_scoring.py --advantage`): per-second rewards (V +1, X -1,
+  near-miss -1, stall -0.5, dithering -0.25, good avoidance +0.5) plus +3 / -1 for reaching / not
+  reaching the line; discounted return with a 3 s half-life; weight = exp(advantage) clipped to
+  0.25..3; X / near-miss / stall frames stay dropped.
+
+```bash
+# car (round 2)
+ssh adeept@10.42.0.1 "cd ~/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py --wait-go \
+    --seg-model models/seg_r2/model.onnx --model models/bc_rl1/model.onnx --record ~/car_dataset_raw1 --explore 0.05"
+# laptop
+python3 reward_scoring.py --root ~/car_dataset_raw1 --advantage
+python3 train.py --root ~/car_dataset_raw1 --reward --init-from models/bc_rl1 --epochs 10 --out models/bc_rl2
+```
+
+### 9.2 Lock mode (`--fusion lock`)
+
+BC picks **which** Dijkstra path to take; once a path at least `--lock-min-cm` (45 cm, measured
+along the path) is chosen, the car follows it instead of re-picking every frame:
+
+1. No lock: BC's left / straight / right picks the side; Dijkstra's best path on that side is locked
+   if it is >= 45 cm (`BC pick, locked`). If BC's side has none, Dijkstra's own best path is locked
+   if it is >= 45 cm (`Dijkstra pick, locked`). No path that long: gate mode decides.
+2. Locked: the path's direction is kept relative to the course (camera heading) and re-found each
+   frame within +/-20 deg (`locked path`).
+3. Released when that path is gone or shorter than 45 cm, after `--lock-s` (1.8 s), after the car has
+   turned `--lock-turn-deg` (60) since locking, or when the car stops / reverses.
+
+`decisions.csv` logs `lock` (who picked + side) and `lock_release`. Train with
+`train.py --lock-labels`: frames of a locked path are labelled with the locked side (which path to
+pick), weighted by the rewards as before.
+
+Offline (1,540 test frames, bc_rl2 + seg_r2): left<->right flips between consecutive frames 62 -> 40
+(gate -> lock); BC chose 70 % of the locks; the straight-line "heading clear" check drops (48 % -> 33 %,
+the same level as Dijkstra alone) because locked paths curve; they run through free cells of the map.
+
+```bash
+ssh adeept@10.42.0.1 "cd ~/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py --wait-go --fusion lock \
+    --seg-model models/seg_r2/model.onnx --model models/bc_rl2/model.onnx --record ~/car_dataset_raw1"
+python3 train.py --root ~/car_dataset_raw1 --reward --lock-labels --init-from models/bc_rl2 --epochs 10 --out models/bc_rl3
+```
+
+### 9.3 BC's predicted path on the live view
+
+Every frame, BC's steering angle is drawn as the path the car would take if it kept that steering
+(blue on the camera view and the top-down map; red from where it would enter an obstacle's safety
+buffer), next to Dijkstra's path (yellow). The HUD's second line shows `BC <side> <angle> path clear
+<N>cm`, and `decisions.csv` logs `bc_path_clear_cm`. The path uses an EFFECTIVE wheelbase of 45 cm
+(`--bc-path-wheelbase-cm`): measured with the camera heading on four runs, steering +/-22 deg turned the
+car on a ~120-130 cm radius, about 3x wider than its 15 cm geometric wheelbase gives (the wheels scrub).
+Cells the camera cannot see (the ~38 cm blind zone) count as clear.
+
+### 9.4 MPPI (`--fusion mppi`)
+
+Model predictive path integral control (`mppi.py`) optimises the steering every frame, starting from
+BC's predicted path: 256 steering plans of 25 x 4 cm (1 m), sampled around last frame's solution,
+BC's angle and Dijkstra's angle, rolled out with the measured turning (45 cm effective wheelbase) on
+Dijkstra's map and scored on collisions, map cost (unseen floor capped at 1 per step), forward
+progress, Dijkstra's goal, distance from BC's steering (w_bc 20) and smoothness. The cost-weighted
+average is the new plan; the car steers with its first step. If even that plan hits an obstacle,
+Dijkstra's own decision is used (`Dijkstra, MPPI unsafe`). Live view: BC's path blue, MPPI's green,
+Dijkstra's yellow; `decisions.csv` logs `mppi_fit_deg` (how far MPPI moved from BC). ~1 ms per frame
+on the laptop.
+
+Offline (1,540 test frames, bc_rl2 + seg_r2), when moving:
+
+| | agrees with the action taken | arc at that steering clear for 60 cm | left<->right flips |
+|---|---|---|---|
+| BC alone | 74 % | 48 % | 3 % |
+| Dijkstra alone | 53 % | 64 % | 6 % |
+| gate | 56 % | 67 % | 5 % |
+| lock | 54 % | 64 % | 3 % |
+| **MPPI** | **62 %** | **80 %** | 4 % |
+
+MPPI is scored on the same map it optimises on, so its arc-clear figure is partly by construction.
+Training: self-learning runs label frames with the car's own command, which in this mode is MPPI's
+steering, so `train.py --reward` already teaches BC the optimised steering.
+
+### 9.5 Trail memory (`navigator.py`, on by default with the camera heading) and 30 % speed
+
+- **No finish direction is assumed**: the car may start facing any way; the run ends when the IR sees the
+  black line (drive 1 s more, then stop). (`--start-heading-deg` / `--course-progress` were removed.)
+- **Position** is dead-reckoned from GO (camera heading + motor speed, 0.72 cm/s per %, not verified;
+  likely off at 20 %). Console `pos x,y cm`; `decisions.csv` `pos_x_cm`, `pos_y_cm`.
+- **Trail**: 10 cm cells the car drove over, fading over 60 s; grey-blue squares on the map.
+  MPPI pays `--trail-weight` (1.5) per step on recent trail; after a block, when the sonar shows room
+  on both sides, the car turns away from its trail (`chose by trail`). `--no-navigator` turns it off.
+- **Sonar**: stops at `--stop-cm 10` from the bumper (was 22) and slows from `--slow-cm 25` (was 45). The Pico's own
+  15 cm guard (from the sonar face, about 9.5 cm from the bumper) stays as the backstop.
+- **Speed**: `--speed 30 --min-speed 30 --reverse-speed 30 --turn-boost 0` by default (was 30/30/38/+6; briefly 20 %).
+  For gentler runs use `--speed 20 --min-speed 20 --reverse-speed 20`.
+
+### 9.6 Stuck: wait 0.4 s, then reverse, with an automatic penalty
+
+Every time the car has to back off (blocked while turning, sonar check says reverse, or the picture froze
+while driving), it now stands still for `--stuck-wait-s` (0.4 s, state `WAIT`) before reversing. Each one is
+logged as `STUCK #n` and, when recording, written to `marks.csv` as kind `stuck` (no key press needed).
+`reward_scoring.py` treats it like a softer X: the 2 s before it count x0.25 and, with `--advantage`, -1 per
+second. `--stuck-wait-s 0` turns the pause off (the penalty stays).
+
+### 9.7 Recovery turns until there is a way out (from the 2026-11-14 stuck analysis)
+
+The stuck runs showed 116 of 138 stucks facing an arena wall / boxes 50-60 cm away, each recovery turning
+only ~22 deg (73 of 138 got stuck again before driving). Now:
+
+- **One recovery = one stuck** (one penalty). After the 0.4 s wait + reverse, the TURN keeps going past
+  `--turn-s` until the camera map shows `--way-out-cm` (80) of clear floor ahead (and the sonar agrees) or
+  the camera heading has turned `--recover-turn-deg` (90) since the stuck, at most `--recover-turn-max-s`
+  (3 s) extra. If the wall comes close while turning, it does another reverse + turn leg the same way
+  (a 3-point turn, up to `--recover-legs` 4) instead of a fresh sonar check. Log: `recovery leg n/4`,
+  `recovery done: ...`.
+- **Side = the longer open view**: after the sonar check, the side with the deeper echo (more than 5 cm
+  deeper; no echo counts as 150 cm); the trail only breaks ties.
+- `--turn-boost 6` again (36 % on |steer| >= 20): full-lock turns stalled at 30 % (15 stucks in one run).
+- **IR finish needs all 3 sensors** (`--ir-exit-count 3`): a card's base / tape marks gave 1-2 sensors and
+  ended a run early; the real line crossing gave 3. Kept at 1 reading (`--ir-exit-frames 1`): at 30 % the
+  line passes under the car in about one IR reading, so 3 readings in a row would miss it.
+
+## 10. Reinforcement learning driver (`--driver rl` / `--driver rl-mppi`)
+
+The brief asks for reinforcement learning "implemented separately for decision-making". The RL policy is
+trained in **MuJoCo on the team's arena** (simulator code: `yolo` branch `sim/` for the arena; RL code in
+`rl/nav/` of that branch's working copy, see 10.6) and runs on the car with **numpy only** (no torch on the Pi).
+
+### 10.1 What the policy sees and does
+
+It does **not** see camera pixels. It sees what the car's own pipeline produces, so the simulator and the car
+give it the same kind of input:
+
+| Input (75 numbers, 76 in delta mode) | On the car | In the simulator |
+|---|---|---|
+| 15 depths across the 64.2 deg view (+ previous frame) | rays marched through Dijkstra's obstacle grid from `seg_r2` + sonar cells; nothing closer than the 38 cm blind zone | MuJoCo ray casts, same blind zone, map noise matched to the real car (10 % + 6 cm, 5 % missed, 4 % ghost obstacles) |
+| 15 "human" flags | every obstacle counts as a person (`--rl-human all`, no person detector on the car) | true class of the printed picture (person / car / building) |
+| obstacle memory, 13 directions -90..+90 deg (`ray_memory.py`) | ray hits stored with the navigator's position and camera heading, kept 3 s | same code, odometry with scale error + drift |
+| sonar, odometry (back-to-start vector, heading), time, previous action, reverse counter, steering angle (delta) | Pico sonar, navigator, camera heading | simulated |
+
+Actions (one decision every 0.2 s, held in between): **delta mode** (default policy) = drive forward while
+changing the steering by -13 / -6.5 / 0 / +6.5 / +13 deg (the Pi keeps the running angle, clamped to +-26),
+reverse while steering +-13, or stop. A full turn from straight takes 0.8 s, so the wheels can no longer flip
+lock-to-lock between two frames (the "zig-zag" of the absolute-angle policy, ~22 such jumps per run).
+
+### 10.2 Reward (simulator)
+
+| Term | Value | Why |
+|---|---|---|
+| progress | +10 per metre of NEW ground towards the finish | only new ground: no reward for driving back and forth |
+| finish (black line) | +20 | the task |
+| collision (padded 30 x 20 cm box touches anything) | -20, episode ends | safety |
+| clearance | person pictures: penalty inside 35 cm (weight 0.6); other obstacles inside 15 cm (0.3) | class-dependent behaviour (brief) |
+| time / stop / reverse / direction change | -0.02 / -0.02 / -0.03 / -0.02 per step | finish quickly and smoothly |
+| steering jerk (delta mode) | -0.05 x (change of the steering rate / 13 deg)^2 | smooth steering |
+
+### 10.3 Safety layers
+
+1. **Safety shield** (`shield.py`, same file in the simulator and on the car): before each decision, forward
+   actions are removed if a remembered obstacle is within 35 cm anywhere the nose sweeps through (from straight
+   ahead to the turn direction), or the sonar is under 18 cm for the straighter actions; reversing is removed
+   after ~1 s in a row or when the memory has something within 15 cm behind. The policy picks the best
+   *allowed* action. (In the simulator the shield cut forward collisions at full lock and blind reversing,
+   the two causes of most crashes.)
+2. **Sonar veto**: forward becomes stop under `--stop-cm` (10 cm).
+3. **Pico guard** (15 cm, firmware) and the 0.4 s motor watchdog.
+4. **IR finish**: all 3 IR sensors on black -> drive 1 s, stop for good.
+5. `--driver rl-mppi`: MPPI turns the policy's steering into a drivable arc checked against the map and the
+   sonar barrier; if no arc is safe, Dijkstra steers; if there is no path, the car stops.
+
+### 10.4 Sim-to-real
+
+- **Real data in the policy's format** (`rl_real_dataset.py`): 61,589 transitions from 72 recorded sessions
+  (manual and autonomous), each frame run through `seg_r2` -> Dijkstra grid -> the same rays/memory/odometry as
+  on the car; reward from what can be measured on the car (contacts = sonar < 6 cm or a stuck/X mark, sonar
+  clearance, V marks, IR black line). `to_delta()` converts it to the delta-steering format.
+- **Offline RL on the real data** (`rl/nav/iql_finetune.py`, implicit Q-learning): starts from the simulator
+  policy, mixes real and simulator transitions 50/50, 15 of the 72 sessions held out for testing.
+- **Lighting**: `seg_r2` was trained with random brightness/contrast/colour and blur; stress test on 692
+  held-out frames in 10.5.
+
+### 10.5 Results
+
+Simulator: the same **200 held-out arenas** (seeds never used in training) for every controller, in 8
+conditions (standard = 1-2 pictures per class + 0-4 random extra obstacles, any start direction; arena_start
+= facing down the arena; pictures_only; dense = up to 8 extra obstacles; real_noise; car turning wide / tight;
+servo lag 0.05-0.2 s). "Rules" is a simulated copy of the car's rule-based recovery (`rl/nav/baseline.py`).
+Pooled over all 8 conditions (1,600 runs per controller):
+
+| Controller | Success | Collisions | Timeouts | Lock-to-lock jumps / run | Mean steering change / step |
+|---|---|---|---|---|---|
+| Rules (current recovery) | 28 % | 72 % | 1 % | 7.9 | 6.4 deg |
+| RL, absolute steering | 56 % | 43 % | 0 % | 22.5 | 15.6 deg |
+| RL, delta steering | 53 % | 46 % | 2 % | **0** | 5.7 deg |
+| **RL, delta + safety shield** | **63 %** | **33 %** | 4 % | **0** | 4.9 deg |
+| RL, delta + shield, fine-tuned on real data | 59 % | 37 % | 4 % | **0** | 4.4 deg |
+| RL, delta + shield, trained with servo lag | 59 % | 35 % | 6 % | **0** | 4.9 deg |
+
+Per condition, success / collisions of the shielded policy vs rules: standard 66/32 vs 20/80; arena start
+72/24 vs 44/56; pictures only 83/15 vs 36/64; dense 45/48 vs 16/84; real noise 61/33 vs 41/52; wide turns
+64/33 vs 19/81; tight turns 57/41 vs 28/72; servo lag 58/36 vs 17/83. With 200 runs a rate is +-3-4 points
+(one standard error), so differences under ~7 points are not meaningful. All 200 standard arenas (and 196/200
+dense) are passable for the padded car (checked with a grid search), so failures are the controller's.
+
+- **Class-dependent behaviour**: the RL policies keep a median closest distance of ~0.15 m from person pictures
+  vs ~0.04 m from other obstacles (the reward's 35 cm / 15 cm zones).
+- **Smoothness**: delta steering removed the lock-to-lock jumps entirely (22.5 -> 0 per run).
+- **Shield**: cut collisions from 46 % to 33 % (it removed most forward crashes at full lock and blind reversing,
+  the two largest causes in the crash analysis).
+- **Training curves**: `rl/nav/runs/dqn*/log.csv` (evaluation every 250k steps on 100 arenas); the memory-less
+  first run plateaued at ~27-30 % success, obstacle memory raised it to ~50 %, the shield to ~57-63 %.
+
+Sim-to-real on **real recorded data** (15 sessions held out of the fine-tuning, 13,223 frames, 218 contacts):
+
+| Policy | Same steering direction as the human/car | Forward in the 1 s before a real contact | Forward where the human drove forward |
+|---|---|---|---|
+| Simulator policy (delta + shield) | 20 % | 62 % | 73 % |
+| Fine-tuned on real data (IQL) | **60 %** | **36 %** | 72 % |
+
+(absolute-steering version: 40 % -> 66 % same side, 60 % -> 42 % forward before a contact.) The fine-tuned
+policy is more cautious exactly where the real car got into trouble without becoming hesitant elsewhere. Its
+critic does not yet predict real contacts (AUC 0.50): the real contact labels (sonar < 6 cm, stuck/X marks) are
+noisy.
+
+Lighting stress test of `seg_r2` (692 held-out frames): obstacle IoU 0.95-0.99 and < 1 % of obstacle pixels
+missed under +-50 % brightness, very dim (x0.35), warm/cool light, low contrast, hard shadow, glare and sensor
+noise; floor IoU 0.85-0.88 except a dark shadow band across the floor (0.49 - shadowed floor read as obstacle:
+safe, but can cause false "blocked").
+
+Videos (top-down + onboard camera, same 4 arenas): `rl/nav/videos/rules.mp4`, `rl/nav/videos/rl_delta_shield.mp4`.
+
+### 10.6 Files and commands
+
+Car side (this folder): `rl_driver.py` (policy on the Pi), `ray_memory.py`, `shield.py`, `rl_real_dataset.py`,
+`test_rl_driver.py`; `avoid_bridge.py --driver rl|rl-mppi --rl-policy models/rl_policy/policy.npz`.
+
+Simulator side (`rl/nav/` at the repository root; needs `sim/` from the `yolo` branch): `car_env.py` (environment), `train_dqn.py` (double
+dueling DQN, 3-step returns, 14 parallel simulators), `baseline.py` (simulated copy of the rule-based
+recovery), `shield.py`, `ray_memory.py`, `evaluate.py` (comparison on 200 held-out arenas per condition),
+`iql_finetune.py`, `real_check.py` (held-out real sessions), `watch.py` (live viewer / videos).
+
+```bash
+# train (about 25 min per 2M steps on 16 cores)
+python3 -m rl.nav.train_dqn --steps 2000000 --out rl/nav/runs/myrun --noise real --steer-mode delta --shield --servo-delay
+# compare with the rule-based controller on the same 200 arenas x 8 conditions
+python3 -m rl.nav.evaluate --policy rl=rl/nav/runs/myrun/best.pt:delta+shield --out compare.json
+# watch it (live window) or record videos
+python3 -m rl.nav.watch rl/nav/policies/dqn5_delta_shield.pt --mode delta+shield --live
+MUJOCO_GL=glfw python3 -m rl.nav.watch rl/nav/runs/myrun/best.pt --mode delta+shield --video rl.mp4 --episodes 4
+```
+
+### 10.7 Running it on the car
+
+Copy (once; `models/rl_policy` = best simulator policy, `models/rl_policy_realft` = fine-tuned on real data):
+
+```bash
+cd ~/team4_cnn_dijkstra/dijkstra_CNN
+scp avoid_bridge.py collect_bridge.py rl_driver.py ray_memory.py shield.py mppi.py hybrid.py navigator.py \
+    planner_common.py dijkstra_planner.py camera_heading.py footprint.py adeept@10.42.0.1:~/dijkstra_nav/
+scp -r models/rl_policy models/rl_policy_realft adeept@10.42.0.1:~/dijkstra_nav/models/
+```
+
+Dry run first (motors off, watch :8080), then a real run (RL proposes, MPPI checks, Dijkstra as fallback):
+
+```bash
+ssh adeept@10.42.0.1 "cd ~/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py --wait-go --dry-run \
+    --driver rl-mppi --seg-model models/seg_r2/model.onnx --rl-policy models/rl_policy_realft/policy.npz"
+ssh adeept@10.42.0.1 "cd ~/dijkstra_nav && ~/venv-robot/bin/python -u avoid_bridge.py --wait-go \
+    --driver rl-mppi --seg-model models/seg_r2/model.onnx --rl-policy models/rl_policy_realft/policy.npz \
+    --record ~/car_dataset_raw1"
+```
+
+`--driver rl` runs the policy alone (no MPPI); `--rl-policy models/rl_policy/policy.npz` uses the simulator
+policy. The startup log shows `RL DRIVER ON` (and `MPPI-RL hybrid`); the live view's second line shows the
+action, Q-values and what MPPI did (`MPPI +12 (RL +13)`, `MPPI unsafe -> Dijkstra`, `no safe arc: stop`).

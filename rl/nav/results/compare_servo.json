@@ -1,0 +1,226 @@
+{
+ "standard": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.2,
+   "collision_rate": 0.8,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 13.600000000000058,
+   "return_mean": -6.522951831939004,
+   "progress_mean_m": -0.2214927333989511,
+   "steer_change_mean_deg": 5.670764908091508,
+   "lock_to_lock_jumps_per_episode": 4.635,
+   "min_clearance_human_median_m": 0.4619538192933034,
+   "min_clearance_other_median_m": 0.020365572143962993
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.57,
+   "collision_rate": 0.4,
+   "timeout_rate": 0.03,
+   "time_to_finish_median_s": 17.800000000000118,
+   "return_mean": 11.006251155653828,
+   "progress_mean_m": 0.8982937845288802,
+   "steer_change_mean_deg": 5.031717511426752,
+   "lock_to_lock_jumps_per_episode": 0.04,
+   "min_clearance_human_median_m": 0.1265433307086165,
+   "min_clearance_other_median_m": 0.04161158163395234
+  }
+ },
+ "arena_start": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.44,
+   "collision_rate": 0.56,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 13.00000000000005,
+   "return_mean": 11.088622387767902,
+   "progress_mean_m": 0.7209306293771712,
+   "steer_change_mean_deg": 7.476257655091766,
+   "lock_to_lock_jumps_per_episode": 6.24,
+   "min_clearance_human_median_m": 0.15939083048012093,
+   "min_clearance_other_median_m": 0.02882980519531976
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.675,
+   "collision_rate": 0.295,
+   "timeout_rate": 0.03,
+   "time_to_finish_median_s": 14.800000000000075,
+   "return_mean": 19.1687968002433,
+   "progress_mean_m": 1.072723134771667,
+   "steer_change_mean_deg": 5.44604738736658,
+   "lock_to_lock_jumps_per_episode": 0.0,
+   "min_clearance_human_median_m": 0.151142313211934,
+   "min_clearance_other_median_m": 0.048213330209512545
+  }
+ },
+ "pictures_only": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.36,
+   "collision_rate": 0.64,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 13.70000000000006,
+   "return_mean": 3.19852233924936,
+   "progress_mean_m": 0.1412033682197263,
+   "steer_change_mean_deg": 6.245418762077919,
+   "lock_to_lock_jumps_per_episode": 5.285,
+   "min_clearance_human_median_m": 0.26589488918169046,
+   "min_clearance_other_median_m": 0.021918283659479308
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.795,
+   "collision_rate": 0.16,
+   "timeout_rate": 0.045,
+   "time_to_finish_median_s": 16.6000000000001,
+   "return_mean": 25.610840092228845,
+   "progress_mean_m": 1.1189099994011715,
+   "steer_change_mean_deg": 5.327815375296464,
+   "lock_to_lock_jumps_per_episode": 0.02,
+   "min_clearance_human_median_m": 0.1541949065861515,
+   "min_clearance_other_median_m": 0.074319861271967
+  }
+ },
+ "dense": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.16,
+   "collision_rate": 0.84,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 16.000000000000092,
+   "return_mean": -9.834050231540408,
+   "progress_mean_m": -0.344553721980489,
+   "steer_change_mean_deg": 5.761752810003214,
+   "lock_to_lock_jumps_per_episode": 5.14,
+   "min_clearance_human_median_m": 0.4744480464088411,
+   "min_clearance_other_median_m": 0.01963284480620983
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.4,
+   "collision_rate": 0.49,
+   "timeout_rate": 0.11,
+   "time_to_finish_median_s": 19.600000000000144,
+   "return_mean": -2.272299752966816,
+   "progress_mean_m": 0.47719649840906997,
+   "steer_change_mean_deg": 4.158140683441453,
+   "lock_to_lock_jumps_per_episode": 0.04,
+   "min_clearance_human_median_m": 0.15535319604679798,
+   "min_clearance_other_median_m": 0.02985605534013344
+  }
+ },
+ "real_noise": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.41,
+   "collision_rate": 0.52,
+   "timeout_rate": 0.07,
+   "time_to_finish_median_s": 21.50000000000017,
+   "return_mean": 5.678231388486344,
+   "progress_mean_m": 0.582517037396133,
+   "steer_change_mean_deg": 8.487622154321068,
+   "lock_to_lock_jumps_per_episode": 26.11,
+   "min_clearance_human_median_m": 0.1587175140760253,
+   "min_clearance_other_median_m": 0.037036299218148785
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.505,
+   "collision_rate": 0.395,
+   "timeout_rate": 0.1,
+   "time_to_finish_median_s": 19.600000000000144,
+   "return_mean": 3.7624174024230332,
+   "progress_mean_m": 0.7077982138419011,
+   "steer_change_mean_deg": 4.434094847552842,
+   "lock_to_lock_jumps_per_episode": 0.02,
+   "min_clearance_human_median_m": 0.1625784583116862,
+   "min_clearance_other_median_m": 0.04135690717629055
+  }
+ },
+ "turn_radius_measured": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.19,
+   "collision_rate": 0.81,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 13.400000000000055,
+   "return_mean": -7.921861267481997,
+   "progress_mean_m": -0.3234842359412917,
+   "steer_change_mean_deg": 5.394189960237099,
+   "lock_to_lock_jumps_per_episode": 4.83,
+   "min_clearance_human_median_m": 0.6217843318725298,
+   "min_clearance_other_median_m": 0.017380605195056506
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.635,
+   "collision_rate": 0.275,
+   "timeout_rate": 0.09,
+   "time_to_finish_median_s": 19.800000000000146,
+   "return_mean": 12.445110589771746,
+   "progress_mean_m": 0.9167935471477319,
+   "steer_change_mean_deg": 4.479248282323564,
+   "lock_to_lock_jumps_per_episode": 0.04,
+   "min_clearance_human_median_m": 0.14214870005809216,
+   "min_clearance_other_median_m": 0.04694189744877554
+  }
+ },
+ "turn_radius_geometric": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.275,
+   "collision_rate": 0.725,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 14.000000000000064,
+   "return_mean": -0.11217015540063471,
+   "progress_mean_m": 0.15260542267983937,
+   "steer_change_mean_deg": 6.680445890843242,
+   "lock_to_lock_jumps_per_episode": 6.39,
+   "min_clearance_human_median_m": 0.2258415638114208,
+   "min_clearance_other_median_m": 0.023647119379879206
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.515,
+   "collision_rate": 0.44,
+   "timeout_rate": 0.045,
+   "time_to_finish_median_s": 16.000000000000092,
+   "return_mean": 10.172711054263575,
+   "progress_mean_m": 0.7942078338630724,
+   "steer_change_mean_deg": 5.470648764413699,
+   "lock_to_lock_jumps_per_episode": 0.02,
+   "min_clearance_human_median_m": 0.1615987162656244,
+   "min_clearance_other_median_m": 0.03641796162814105
+  }
+ },
+ "servo_delay": {
+  "hand": {
+   "episodes": 200,
+   "success_rate": 0.17,
+   "collision_rate": 0.83,
+   "timeout_rate": 0.0,
+   "time_to_finish_median_s": 14.000000000000064,
+   "return_mean": -8.757133556896944,
+   "progress_mean_m": -0.30070542948481455,
+   "steer_change_mean_deg": 5.440983716870064,
+   "lock_to_lock_jumps_per_episode": 4.68,
+   "min_clearance_human_median_m": 0.48345556462772776,
+   "min_clearance_other_median_m": 0.01713409693397526
+  },
+  "rl_servo": {
+   "episodes": 200,
+   "success_rate": 0.59,
+   "collision_rate": 0.35,
+   "timeout_rate": 0.06,
+   "time_to_finish_median_s": 19.000000000000135,
+   "return_mean": 10.748359295110031,
+   "progress_mean_m": 0.8612929321725494,
+   "steer_change_mean_deg": 4.7267500350797285,
+   "lock_to_lock_jumps_per_episode": 0.02,
+   "min_clearance_human_median_m": 0.14190616889569652,
+   "min_clearance_other_median_m": 0.042502347220623383
+  }
+ }
+}

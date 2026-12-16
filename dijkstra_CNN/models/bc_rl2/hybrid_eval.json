@@ -1,0 +1,266 @@
+{
+  "frames": 1540,
+  "split": "test",
+  "bc_model": "models/bc_rl2",
+  "seg_model": "models/seg_r2",
+  "dijkstra_weight": 0.75,
+  "drivers": {
+    "bc": {
+      "agree_human": 0.7441558441558441,
+      "agree_ci95": [
+        0.7217740361247219,
+        0.7653225675682994
+      ],
+      "agree_when_moving": 0.7441558441558441,
+      "agree_moving_ci95": [
+        0.7217740361247219,
+        0.7653225675682994
+      ],
+      "clear_heading": 0.32142857142857145,
+      "clear_ci95": [
+        0.29857196325228286,
+        0.34517387181266157
+      ],
+      "stopped": 0.0
+    },
+    "dijkstra": {
+      "agree_human": 0.4461038961038961,
+      "agree_ci95": [
+        0.42144134613608825,
+        0.47103466953805856
+      ],
+      "agree_when_moving": 0.5292758089368259,
+      "agree_moving_ci95": [
+        0.5020748014286822,
+        0.5563040366726659
+      ],
+      "clear_heading": 0.37442218798151,
+      "clear_ci95": [
+        0.3484996672815388,
+        0.4010858429679417
+      ],
+      "stopped": 0.15714285714285714
+    },
+    "check": {
+      "agree_human": 0.4681818181818182,
+      "agree_ci95": [
+        0.44336979677162514,
+        0.4931521883854013
+      ],
+      "agree_when_moving": 0.5554699537750385,
+      "agree_moving_ci95": [
+        0.5283123555444472,
+        0.5823001798054755
+      ],
+      "clear_heading": 0.47534668721109397,
+      "clear_ci95": [
+        0.4482912973478702,
+        0.5025475758299419
+      ],
+      "stopped": 0.15714285714285714
+    },
+    "check_dir": {
+      "agree_human": 0.4461038961038961,
+      "agree_ci95": [
+        0.42144134613608825,
+        0.47103466953805856
+      ],
+      "agree_when_moving": 0.5292758089368259,
+      "agree_moving_ci95": [
+        0.5020748014286822,
+        0.5563040366726659
+      ],
+      "clear_heading": 0.45454545454545453,
+      "clear_ci95": [
+        0.4276306443313067,
+        0.48172852809028444
+      ],
+      "stopped": 0.15714285714285714
+    },
+    "gate": {
+      "agree_human": 0.474025974025974,
+      "agree_ci95": [
+        0.44918257604845163,
+        0.4989986363246311
+      ],
+      "agree_when_moving": 0.5624036979969184,
+      "agree_moving_ci95": [
+        0.5352702167410203,
+        0.5891688855276428
+      ],
+      "clear_heading": 0.4768875192604006,
+      "clear_ci95": [
+        0.4498235917524564,
+        0.5040878518517425
+      ],
+      "stopped": 0.15714285714285714
+    },
+    "blend": {
+      "agree_human": 0.4461038961038961,
+      "agree_ci95": [
+        0.42144134613608825,
+        0.47103466953805856
+      ],
+      "agree_when_moving": 0.5292758089368259,
+      "agree_moving_ci95": [
+        0.5020748014286822,
+        0.5563040366726659
+      ],
+      "clear_heading": 0.3859784283513097,
+      "clear_ci95": [
+        0.35986734233162065,
+        0.4127624461157604
+      ],
+      "stopped": 0.15714285714285714
+    },
+    "lock": {
+      "agree_human": 0.4584415584415584,
+      "agree_ci95": [
+        0.4336894348931161,
+        0.4834005049038163
+      ],
+      "agree_when_moving": 0.5439137134052389,
+      "agree_moving_ci95": [
+        0.5167276986461211,
+        0.5708405585059011
+      ],
+      "clear_heading": 0.3312788906009245,
+      "clear_ci95": [
+        0.3062039433359959,
+        0.3573495949746559
+      ],
+      "stopped": 0.15714285714285714
+    },
+    "mppi": {
+      "agree_human": 0.5227272727272727,
+      "agree_ci95": [
+        0.4977548121164232,
+        0.5475866270571292
+      ],
+      "agree_when_moving": 0.6201848998459168,
+      "agree_moving_ci95": [
+        0.5934631084276312,
+        0.6461973848305349
+      ],
+      "clear_heading": 0.3204930662557781,
+      "clear_ci95": [
+        0.29566692964182223,
+        0.34637861568412226
+      ],
+      "stopped": 0.15714285714285714
+    }
+  },
+  "human_clear_heading": 0.44285714285714284,
+  "sources": {
+    "check": {
+      "BC": 0.22272727272727272,
+      "Dijkstra fallback": 0.6201298701298701,
+      "blocked": 0.15714285714285714
+    },
+    "check_dir": {
+      "BC": 0.18896103896103897,
+      "Dijkstra fallback": 0.6538961038961039,
+      "blocked": 0.15714285714285714
+    },
+    "gate": {
+      "BC": 0.21428571428571427,
+      "BC direction, Dijkstra path": 0.11298701298701298,
+      "Dijkstra override": 0.5155844155844156,
+      "blocked": 0.15714285714285714
+    },
+    "blend": {
+      "blend": 0.12727272727272726,
+      "Dijkstra, blend unsafe": 0.6019480519480519,
+      "Dijkstra, open floor": 0.11363636363636363,
+      "blocked": 0.15714285714285714
+    },
+    "lock": {
+      "Dijkstra override": 0.007792207792207792,
+      "BC pick, locked": 0.08506493506493507,
+      "Dijkstra pick, locked": 0.03831168831168831,
+      "locked path": 0.7116883116883117,
+      "blocked": 0.15714285714285714
+    },
+    "mppi": {
+      "MPPI": 0.7064935064935065,
+      "Dijkstra, MPPI unsafe": 0.13636363636363635,
+      "blocked": 0.15714285714285714
+    }
+  },
+  "bc_unsafe": {
+    "frames": 803,
+    "of_frames_with_path": 1298,
+    "bc_drives_with_no_path": 242,
+    "human_agreed_with_bc": 567,
+    "check_made_clear": 202,
+    "check_changed_decision": 506,
+    "check_human_agreed": 340,
+    "check_dir_made_clear": 196,
+    "check_dir_changed_decision": 514,
+    "check_dir_human_agreed": 336,
+    "gate_made_clear": 207,
+    "gate_changed_decision": 500,
+    "gate_human_agreed": 342,
+    "blend_made_clear": 207,
+    "blend_changed_decision": 514,
+    "blend_human_agreed": 336,
+    "lock_made_clear": 176,
+    "lock_changed_decision": 482,
+    "lock_human_agreed": 354,
+    "mppi_made_clear": 103,
+    "mppi_changed_decision": 452,
+    "mppi_human_agreed": 400
+  },
+  "arc_clear": {
+    "bc": 0.4805194805194805,
+    "dijkstra": 0.6371340523882897,
+    "check": 0.6656394453004623,
+    "check_dir": 0.6587057010785824,
+    "gate": 0.6671802773497689,
+    "blend": 0.6340523882896765,
+    "lock": 0.6440677966101694,
+    "mppi": 0.7973805855161787
+  },
+  "flips": {
+    "bc": {
+      "pairs": 1417,
+      "flips": 39,
+      "rate": 0.027522935779816515
+    },
+    "dijkstra": {
+      "pairs": 1156,
+      "flips": 68,
+      "rate": 0.058823529411764705
+    },
+    "check": {
+      "pairs": 1156,
+      "flips": 68,
+      "rate": 0.058823529411764705
+    },
+    "check_dir": {
+      "pairs": 1156,
+      "flips": 68,
+      "rate": 0.058823529411764705
+    },
+    "gate": {
+      "pairs": 1156,
+      "flips": 62,
+      "rate": 0.05363321799307959
+    },
+    "blend": {
+      "pairs": 1156,
+      "flips": 68,
+      "rate": 0.058823529411764705
+    },
+    "lock": {
+      "pairs": 1156,
+      "flips": 40,
+      "rate": 0.03460207612456748
+    },
+    "mppi": {
+      "pairs": 1156,
+      "flips": 49,
+      "rate": 0.04238754325259515
+    }
+  }
+}

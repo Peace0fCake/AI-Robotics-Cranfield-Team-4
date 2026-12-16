@@ -1,0 +1,23 @@
+{
+ "steps": 2000000,
+ "workers": 14,
+ "out": "rl/nav/runs/dqn5",
+ "lr": 0.0003,
+ "gamma": 0.99,
+ "nstep": 3,
+ "batch": 256,
+ "buffer": 1000000,
+ "eps_steps": 150000,
+ "train_every": 7,
+ "target_every": 4000,
+ "eval_every": 250000,
+ "eval_eps": 100,
+ "seed": 0,
+ "no_generic": false,
+ "no_human_flags": false,
+ "noise": "real",
+ "init": "rl/nav/runs/dqn4/best.pt",
+ "steer_mode": "delta",
+ "w_jerk": 0.05,
+ "shield": true
+}

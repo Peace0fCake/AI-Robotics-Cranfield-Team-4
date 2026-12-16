@@ -1,0 +1,56 @@
+{
+  "input": {
+    "width": 160,
+    "height": 60,
+    "channels": "BGR",
+    "scale": "1/255",
+    "source_crop": "none: whole sensor view scaled down (--raw-view)"
+  },
+  "arch": "mnv2",
+  "pretrained": true,
+  "init_from": "models/seg_final",
+  "view": "raw",
+  "outputs": [
+    "logit_right",
+    "logit_straight",
+    "logit_left",
+    "logit_blocked"
+  ],
+  "region": null,
+  "label_shift": 2,
+  "block_cm": 25,
+  "best_epoch": 16,
+  "root": "/home/hriday/car_dataset_raw1",
+  "frames": {
+    "train": 2204,
+    "val": 199,
+    "test": 198
+  },
+  "test": {
+    "loss": 3.6295828819274902,
+    "steer_acc": 0.7441860465116279,
+    "blocked_acc": 0.5454545454545454,
+    "blocked_recall": 0.5308641975308642,
+    "blocked_precision": 0.45263157894736844,
+    "blocked_balanced": 0.5432098765432098,
+    "confusion": [
+      [
+        62,
+        9,
+        6
+      ],
+      [
+        10,
+        27,
+        3
+      ],
+      [
+        1,
+        4,
+        7
+      ]
+    ]
+  },
+  "created": "2026-12-14 14:05:31",
+  "temperature": 3.4
+}

@@ -244,6 +244,8 @@ def render_grid_overlay(
     cell_px: int = 5,
     ir: Optional[Sequence[int]] = None,
     active_steer: Optional[float] = None,
+    extra_paths: Optional[Sequence] = None,
+    extra_cells: Optional[Sequence] = None,
 ) -> np.ndarray:
     """Render a clean, uncluttered top-down occupancy grid (Floor / Obstacle / Buffer) for :8080."""
     rows, cols = plan.raw_occ.shape
@@ -284,6 +286,12 @@ def render_grid_overlay(
             lbl = f"{dist_cm}cm" if hi else f"{dist_cm}"
             _put_pill_text(canvas, lbl, (3, ry - 3), 0.36 if hi else 0.28, (210, 218, 228), pad=2)
 
+    # extra cells, e.g. the trail from navigator.py: [(cells as (row, col) floats, BGR colour), ...]
+    for cells, col in (extra_cells or ()):
+        for r, c in cells:
+            x0, y0 = int(round(c * cell_px)), int(round(r * cell_px))
+            cv2.rectangle(canvas, (x0 + 1, y0 + 1), (x0 + cell_px - 2, y0 + cell_px - 2), col, -1)
+
     # Planned path polyline (crisp yellow with dark outline)
     if len(plan.path) >= 2:
         pts = np.array(
@@ -292,6 +300,13 @@ def render_grid_overlay(
         )
         cv2.polylines(canvas, [pts], False, (10, 10, 10), 4 if hi else 3, cv2.LINE_AA)
         cv2.polylines(canvas, [pts], False, (0, 255, 255), 2, cv2.LINE_AA)
+    # extra paths, e.g. BC's predicted path from hybrid.py: [(cells as (row, col) floats, BGR colour), ...]
+    for cells, col in (extra_paths or ()):
+        if len(cells) >= 2:
+            pts = np.array([[int(round((c + 0.5) * cell_px)), int(round((r + 0.5) * cell_px))] for r, c in cells],
+                           dtype=np.int32)
+            cv2.polylines(canvas, [pts], False, (10, 10, 10), 4 if hi else 3, cv2.LINE_AA)
+            cv2.polylines(canvas, [pts], False, col, 2, cv2.LINE_AA)
 
     # Left / Right orientation badges at bottom corners
     _put_pill_text(canvas, "L", (4, grid_h - 5), 0.42 if hi else 0.30, (220, 225, 235), pad=2)

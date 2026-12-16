@@ -299,8 +299,15 @@ def test_controller_brakes_and_aborts_turn_on_close_block():
     c2 = ab.Controller(a, can_look=True)
     c2.state, c2.state_until, c2.side = "TURN", 20.0, -1
     c2.step(vb, (None, -30), 15.0)
-    _, _, _, i3 = c2.step(vb, (None, -30), 15.1)
-    assert i3["state"] == "REVERSE"
+    stuck = []
+    c2.on_stuck = stuck.append
+    v3, _, _, i3 = c2.step(vb, (None, -30), 15.1)
+    assert i3["state"] == "WAIT" and v3 == 0 and len(stuck) == 1     # stuck: stand still 0.4 s first ...
+    v3b, _, _, i3b = c2.step(vb, (None, -30), 15.3)
+    assert i3b["state"] == "WAIT" and v3b == 0
+    v3c, _, _, i3c = c2.step(vb, (None, -30), 15.55)
+    assert i3c["state"] == "REVERSE" and v3c < 0                       # ... then reverse
+    assert len(stuck) == 1 and c2.n_stuck == 1                          # one penalty per stuck
 
     # 3) TURN -> SETTLE (v=0, look=0) -> DRIVE when clear (and DRIVE keeps sonar steady at look=0)
     c3 = ab.Controller(a, can_look=True)
@@ -310,8 +317,9 @@ def test_controller_brakes_and_aborts_turn_on_close_block():
     v5, _, l5, i5 = c3.step(vo, (80.0, 0), 20.5)
     assert v5 > 0 and l5 == 0 and i5["state"] == "DRIVE"
 
-    # 4) Sonar < 22 cm triggers immediate stop/CHECK in DRIVE (even if camera still sees open floor)
-    _, _, _, i_son = c3.step(vo, (19.0, 0), 20.6)
+    # 4) Sonar < --stop-cm (10 cm, already measured from the bumper here) triggers immediate stop/CHECK
+    #    in DRIVE (even if camera still sees open floor)
+    _, _, _, i_son = c3.step(vo, (8.0, 0), 20.6)
     assert i_son["state"] == "CHECK"
 
     # 5) TURN -> SETTLE -> CHECK/REVERSE (never lunges into DRIVE) if still blocked after turn
@@ -328,3 +336,56 @@ if __name__ == "__main__":
     for fn in fns:
         fn()
     print(f"PASSED {len(fns)}/{len(fns)} tests")
+
+
+def test_recovery_turns_until_way_out():
+    """Stuck in front of a wall: the recovery keeps turning (extra reverse+turn legs, one penalty) until the
+    camera shows a way out or the car has turned --recover-turn-deg; the IR finish needs all 3 sensors."""
+    try:
+        import avoid_bridge as ab
+    except ImportError:
+        return
+    from types import SimpleNamespace
+
+    a = ab.default_args(planner="dijkstra", start_straight_s=0.0)
+    assert a.turn_boost == 6 and a.ir_exit_count == 3
+    mid = SimpleNamespace(blocked=True, max_depth_cm=40.0, goal_type="blocked", latency_ms=2.0,   # wall ahead,
+                          steer_deg=0.0, escape_side=1, path_clearance_cm=0.0,                    # not close
+                          extra={"planner": "v5+Dijkstra"})
+    close = SimpleNamespace(blocked=True, max_depth_cm=15.0, goal_type="blocked", latency_ms=2.0,
+                            steer_deg=0.0, escape_side=1, path_clearance_cm=0.0, extra={"planner": "v5+Dijkstra"})
+    op = SimpleNamespace(blocked=False, max_depth_cm=120.0, goal_type="frontier", latency_ms=2.0,
+                         steer_deg=5.0, escape_side=1, path_clearance_cm=25.0, extra={"planner": "v5+Dijkstra"})
+    vis = lambda p: {"free": np.full(32, 0.5), "patch_ok": True, "patch_dev": 0.0, "plan": p, "side_bg": (0.5, 0.5)}
+
+    c = ab.Controller(a, can_look=True)
+    stuck = []
+    c.on_stuck = stuck.append
+    c.heading = 0.0
+    c._reverse(10.0, a.reverse_s, "test wall")                     # stuck -> WAIT -> REVERSE -> TURN
+    assert c.state == "WAIT" and len(stuck) == 1
+    c.side, c.recover_check = 1, False
+    c.state, c.state_until = "TURN", 11.0
+    # turn time is over, but the wall is still in view and the car turned only 20 deg -> keeps turning
+    c.heading = 20.0
+    _, steer, _, i = c.step(vis(mid), (60.0, 0), 11.2)
+    assert i["state"] == "TURN" and steer > 0
+    # the wall comes close while turning -> another reverse leg of the SAME recovery (no new penalty)
+    c.step(vis(close), (None, 0), 11.3)                           # (a clear sonar echo would overrule it)
+    _, _, _, i = c.step(vis(close), (None, 0), 11.4)
+    assert i["state"] == "WAIT" and c.man_legs == 1 and len(stuck) == 1
+    # ... reverse, turn again; now the camera sees 120 cm of clear floor -> recovery done -> SETTLE -> DRIVE
+    c.state, c.state_until = "TURN", 13.0
+    c.heading = 45.0
+    _, _, _, i = c.step(vis(op), (80.0, 0), 12.8)
+    assert i["state"] == "SETTLE" and not c.man_active
+    # without a way out, the turn also ends once the car has turned --recover-turn-deg (90)
+    c._reverse(20.0, a.reverse_s, "test wall 2")
+    assert len(stuck) == 2
+    c.state, c.state_until, c.heading = "TURN", 21.0, 30.0
+    c.man_h0 = 0.0
+    _, _, _, i = c.step(vis(mid), (60.0, 0), 21.5)
+    assert i["state"] == "TURN"
+    c.heading = 95.0
+    _, _, _, i = c.step(vis(mid), (60.0, 0), 21.6)
+    assert i["state"] == "SETTLE"

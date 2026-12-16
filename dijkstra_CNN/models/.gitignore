@@ -1,0 +1,3 @@
+# Model weights for the four methods are kept in git on purpose (small, needed to run on the car).
+!*.onnx
+!*.pt

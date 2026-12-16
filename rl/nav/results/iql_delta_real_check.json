@@ -1,0 +1,20 @@
+{
+ "frames": 13223,
+ "sessions": 15,
+ "contacts": 218,
+ "pre_contact_frames": 539,
+ "sim_policy": {
+  "same_side_as_human": 0.2036545829649278,
+  "forward_when_human_forward": 0.7303271441202476,
+  "forward_before_contact": 0.62152133580705,
+  "forward_elsewhere": 0.6994638915168716,
+  "value_auc_contact": 0.47293714079766247
+ },
+ "finetuned": {
+  "same_side_as_human": 0.6021220159151194,
+  "forward_when_human_forward": 0.7152961980548187,
+  "forward_before_contact": 0.36363636363636365,
+  "forward_elsewhere": 0.38568274992116053,
+  "value_auc_contact": 0.5014302272039804
+ }
+}

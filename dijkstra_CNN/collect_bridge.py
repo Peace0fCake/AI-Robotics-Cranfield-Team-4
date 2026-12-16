@@ -476,7 +476,7 @@ class Recorder:
         self.writer = threading.Thread(target=self._write_loop, daemon=True)
         self.writer.start()
         self.active, self.segment, self.n, self.t0 = False, 0, 0, None
-        self.marks = {"bad": 0, "good": 0}
+        self.marks = {"bad": 0, "good": 0, "stuck": 0}     # stuck = automatic penalty (avoid_bridge.py)
         log("session folder: %s" % self.dir)
 
     def mark(self, kind):

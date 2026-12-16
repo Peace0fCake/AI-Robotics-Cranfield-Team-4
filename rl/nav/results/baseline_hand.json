@@ -1,0 +1,12 @@
+{
+ "episodes": 200,
+ "success_rate": 0.18,
+ "collision_rate": 0.82,
+ "timeout_rate": 0.0,
+ "time_to_finish_median_s": 15.10000000000008,
+ "return_mean": 0.8276712736523312,
+ "progress_mean_m": -0.0786505078489424,
+ "min_clearance_human_median_m": 0.3148209167606687,
+ "min_clearance_other_median_m": 0.02378342061092649,
+ "eval_s": 9
+}

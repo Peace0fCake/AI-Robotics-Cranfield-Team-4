@@ -1,0 +1,50 @@
+{
+  "task": "floor_obstacle_segmentation",
+  "view": "raw",
+  "input": {
+    "width": 160,
+    "height": 60,
+    "channels": "BGR",
+    "scale": "1/255",
+    "source_crop": "none: whole sensor view scaled down (--raw-view)"
+  },
+  "output": "1x1x15x40 logits, sigmoid = P(obstacle) per cell",
+  "arch": "mnv2_unet",
+  "pretrained": true,
+  "root": "/home/hriday/car_dataset_raw1",
+  "stride": 1,
+  "frames": {
+    "train": 5393,
+    "val": 692,
+    "test": 692
+  },
+  "results": {
+    "best_epoch": 14,
+    "held_out_all": {
+      "obstacle_iou": 0.9873044241297813,
+      "floor_iou": 0.8887944991468557,
+      "pixel_acc": 0.9884739454992166,
+      "obstacle_missed": 0.005715095156259094
+    },
+    "fixed_frames": 26,
+    "network_on_fixed": {
+      "obstacle_iou": 0.9819678630565079,
+      "floor_iou": 0.6579669114394409,
+      "pixel_acc": 0.9825723971293592,
+      "obstacle_missed": 0.011800434654036978
+    },
+    "colour_rule_on_fixed": {
+      "obstacle_iou": 0.8630148103063502,
+      "floor_iou": 0.0008878366380585972,
+      "pixel_acc": 0.8630314832846478,
+      "obstacle_missed": 0.10149124824565933
+    },
+    "floor_grow_on_fixed": {
+      "obstacle_iou": 0.8264318614311608,
+      "floor_iou": 0.015359762039078927,
+      "pixel_acc": 0.8269005373435753,
+      "obstacle_missed": 0.14179766526006488
+    }
+  },
+  "created": "2026-12-14 21:24:35"
+}
