@@ -5,7 +5,7 @@
      the camera image and outputs P(right), P(straight), P(left) and P(blocked). Its choice of
      direction is the DECISION.
   2. The Dijkstra planner (dijkstra_planner.py) has already searched a top-down map built by the
-     floor/obstacle network, with every obstacle grown by half the 29 x 20 cm safety box, and knows
+     floor/obstacle network, with every obstacle grown by 12 cm (half the 18 cm robot + 3 cm margin) for the 29 x 21 cm safety box, and knows
      the cheapest collision-free cost to every cell it can reach.
   3. This module asks the planner: "is there reachable floor, at least --min-frontier-cm ahead, in
      the direction BC chose?" (right = bearings -90..-10 deg, straight = -20..+20, left = +10..+90;

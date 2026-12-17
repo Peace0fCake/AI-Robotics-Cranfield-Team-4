@@ -6,7 +6,7 @@ Replaces the A* planner for the network pipeline. Every frame:
  1. NETWORK -> BIRD'S-EYE GRID. The network's P(obstacle) map of the whole raw view is sampled into
     a top-down grid (default 40 rows x 32 cols x 5 cm = 2.0 m ahead x 1.6 m wide) through the
     camera model in footprint.py (measured: 14.5 cm high, 2.8 deg up, 64.2 x 38.9 deg). Row 39 = the front
-    edge of the robot's 29 x 20 cm safety box. Cells the camera can't see (the ~38 cm blind zone in
+    edge of the robot's 29 x 21 cm safety box. Cells the camera can't see (the ~38 cm blind zone in
     front of the box, outside the view) are UNKNOWN.
 
  2. CORRECTING THE NETWORK (the network's per-pixel answers are noisy; the planner fixes the
@@ -21,8 +21,8 @@ Replaces the A* planner for the network pipeline. Every frame:
       * temporal smoothing: P is blended with the previous frame's grid (--memory), so one bad
         frame can't flip the path
       * sonar (if given): the echo is written into the near cells the camera can't see
- 3. INFLATION: obstacles grow by half the safety box width (10 cm), so the planner can treat the
-    robot as a point and every path cell keeps the whole 29 x 20 cm box clear.
+ 3. INFLATION: obstacles grow by 12 cm (9 cm half of the 18 cm robot + 3 cm margin), so the planner can treat
+    the robot as a point and every path cell keeps the whole 29 x 21 cm box clear.
  4. DIJKSTRA: one single-source search from the box front over the 8-connected grid; step cost =
     length x (1 + proximity cost + w_p x P(obstacle) + unknown cost). Because Dijkstra gives the
     exact cheapest cost to EVERY reachable cell at once, the goal is chosen AFTER the search:

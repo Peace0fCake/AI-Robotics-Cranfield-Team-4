@@ -3,7 +3,7 @@
 
 The planner's input is the floor/obstacle network's output: P(obstacle) for every pixel of the
 raw camera view. Here we make those maps by hand (0 = floor, 1 = obstacle) and check that the
-planner corrects them and plans sensible paths for the 29 x 20 cm safety box.
+planner corrects them and plans sensible paths for the 29 x 21 cm safety box.
 
 Run:  python3 -m pytest -q test_dijkstra_planner.py
 """

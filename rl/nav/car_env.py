@@ -47,7 +47,8 @@ MAX_RANGE = 2.0          # m, from the camera
 BLIND_CM = 38.0          # floor closer than this to the bumper is not seen
 CAM_BACK = 0.13          # camera behind the front bumper (measured)
 REAR_BACK = 0.19         # rear axle behind the bumper
-ENV_LEN, ENV_WID = 0.30, 0.20   # padded collision envelope (D-017), from the bumper backwards
+ENV_LEN, ENV_WID = 0.29, 0.21   # safety box: 26 x 18 cm car (17 cm + 1 cm steer swing) + 1.5 cm per side,
+                                # same as the car's footprint.py; from the bumper backwards
 RAY_Z = 0.08
 DT_SIM, DT_DECIDE = 0.05, 0.2
 MAX_T = 120.0
@@ -75,9 +76,16 @@ def _rot(yaw):
 class CarNavEnv:
     def __init__(self, seed=0, cfg_path="configs/arena.yaml", generic=True, start_yaw="any",
                  human_flags=True, randomize_dynamics=True, noise="sim", n_generic=N_GENERIC, wheelbase=None,
-                 steer_mode="abs", w_jerk=0.05, shield=False, servo_delay=False):
+                 steer_mode="abs", w_jerk=0.05, shield=False, servo_delay=False,
+                 scenario_mix=None, w_straight=0.0):
         self.servo_delay = bool(servo_delay)
         self.steer_mode, self.w_jerk, self.shield = steer_mode, float(w_jerk), bool(shield)
+        # training curriculum: {"normal": p, "straight": p, "centre": p}. None = always normal arenas.
+        #   straight: empty arena, start roughly facing the line -> learn to drive straight to the finish
+        #   centre:   no pictures, 2-4 random obstacles on the arena centre line -> learn to go round them
+        self.scenario_mix = dict(scenario_mix) if scenario_mix else None
+        self.w_straight = float(w_straight)   # penalty for steering when the way ahead is clear
+        self.scenario = "normal"
         self.actions = DACTIONS if steer_mode == "delta" else ACTIONS
         self.obs_dim = OBS_DIM_DELTA if steer_mode == "delta" else OBS_DIM
         self.steer_cmd, self.prev_dsteer = 0.0, 0.0
@@ -139,6 +147,47 @@ class CarNavEnv:
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
         return model, data, spec
+
+    def _place_centre(self):
+        """2-4 random obstacles on the arena centre line (|y| < 0.10 m), spaced along x."""
+        m, d = self.m, self.d
+        self.generic_info = []
+        n = int(self.rng.integers(2, 5))
+        xs = []
+        for _ in range(n):
+            for _try in range(100):
+                x = self.rng.uniform(-0.35, 1.2)
+                if all(abs(x - a) > 0.40 for a in xs):
+                    xs.append(x)
+                    break
+        for i in range(N_GENERIC_MAX):
+            mid = m.body(f"generic_{i}").mocapid[0]
+            g = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"generic_{i}_box")
+            if i >= len(xs):
+                d.mocap_pos[mid] = [0, 0, -10]
+                continue
+            x, y = xs[i], self.rng.uniform(-0.10, 0.10)
+            kind = self.rng.choice(["box", "cyl", "board"])
+            if kind == "box":
+                sx, sy = self.rng.uniform(0.06, 0.18, 2)
+                m.geom_type[g], m.geom_size[g] = mujoco.mjtGeom.mjGEOM_BOX, [sx, sy, 0.12]
+            elif kind == "cyl":
+                r = self.rng.uniform(0.05, 0.13)
+                m.geom_type[g], m.geom_size[g] = mujoco.mjtGeom.mjGEOM_CYLINDER, [r, 0.12, 0]
+            else:
+                m.geom_type[g], m.geom_size[g] = mujoco.mjtGeom.mjGEOM_BOX, [0.005, self.rng.uniform(0.10, 0.22), 0.12]
+            m.geom_rbound[g] = float(np.linalg.norm(m.geom_size[g]))
+            d.mocap_pos[mid] = [x, y, 0.12]
+            yaw = self.rng.uniform(0, math.pi)
+            d.mocap_quat[mid] = [math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]
+            self.generic_info.append({"kind": str(kind), "x": x, "y": y})
+
+    def _clear_generic(self):
+        self.generic_info = []
+        if not self.generic:
+            return
+        for i in range(N_GENERIC_MAX):
+            self.d.mocap_pos[self.m.body(f"generic_{i}").mocapid[0]] = [0, 0, -10]
 
     def _place_generic(self, panes):
         m, d = self.m, self.d
@@ -240,13 +289,32 @@ class CarNavEnv:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         info = self.rand.reset(self.d, self.rng)
+        self.scenario = "normal"
+        if self.scenario_mix:
+            names = list(self.scenario_mix)
+            pr = np.array([self.scenario_mix[k] for k in names], float)
+            self.scenario = str(self.rng.choice(names, p=pr / pr.sum()))
+        if self.scenario in ("straight", "centre"):        # remove the picture obstacles
+            from sim.arena import set_pane
+            for k in range(self.cfg["panes"]["max_count"]):
+                set_pane(self.m, self.d, self.cfg, k, None)
+            info["panes"] = []
         self.panes = info["panes"]
         self.pane_cls = {p["pane"]: p["class"] for p in self.panes}
-        self._place_generic(self.panes)
+        if self.scenario == "centre":
+            self._place_centre()
+        elif self.scenario == "straight":
+            self._clear_generic()
+        else:
+            self._place_generic(self.panes)
         mujoco.mj_forward(self.m, self.d)
         r = info["robot"]
         yaw = math.radians(r["yaw_deg"])
-        if self.start_yaw == "any":
+        if self.scenario == "straight":
+            yaw = math.radians(self.rng.uniform(-90, 90))
+        elif self.scenario == "centre":
+            yaw = math.radians(self.rng.uniform(-90, 90))
+        elif self.start_yaw == "any":
             yaw = self.rng.uniform(-math.pi, math.pi)
         self.yaw = yaw
         f = np.array([math.cos(yaw), math.sin(yaw)])
@@ -370,6 +438,10 @@ class CarNavEnv:
         if self.steer_mode == "delta":           # steering jerk: change of the steering rate
             r -= self.w_jerk * ((dsteer - self.prev_dsteer) / (2 * DSTEER)) ** 2
             self.prev_dsteer = dsteer
+        if self.w_straight > 0 and direction > 0:   # steering with a clear way ahead = wandering
+            front = self.depth[np.abs(self.ray_ang) < math.radians(30)]
+            if front.size and front.min() > 0.6:
+                r -= self.w_straight * (self.applied_steer / STEER_MAX) ** 2
         near = self._clearance()
         for cls_, (d_lim, w) in {"human": (0.35, 0.6), "other": (0.15, 0.3)}.items():
             dmin = near.get(cls_, 9.0)

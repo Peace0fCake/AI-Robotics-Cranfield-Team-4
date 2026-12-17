@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The robot's safety box, and the floor it will sweep, drawn into the RAW camera view.
 
-Robot 26 x 17 cm (length x width) + 1.5 cm safety margin on every side = 29 x 20 cm box.
+Robot 26 x 18 cm (length x width: 17 cm chassis + 1 cm front-wheel steer swing) + 1.5 cm safety margin on every side = 29 x 21 cm box.
 The camera sits at the centre of the robot (centre of the box) at 15 cm height, looking forward.
 Seen from above (cm, X = right, Z = forward from the camera):
 

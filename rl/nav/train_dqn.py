@@ -133,6 +133,9 @@ def main():
                     help="abs: actions are steering angles; delta: actions change the steering by +-6.5/13 deg")
     ap.add_argument("--w-jerk", type=float, default=0.05, help="steering-jerk penalty weight (delta mode)")
     ap.add_argument("--shield", action="store_true", help="safety shield (rl/nav/shield.py) masks unsafe forward actions")
+    ap.add_argument("--scenarios", default=None,
+                    help='training arena mix, e.g. "normal=0.4,straight=0.3,centre=0.3" (eval stays on normal arenas)')
+    ap.add_argument("--w-straight", type=float, default=0.0, help="penalty for steering when the way ahead is clear")
     ap.add_argument("--servo-delay", action="store_true", help="random servo lag (0.05-0.2 s) in the simulator")
     a = ap.parse_args()
 
@@ -143,7 +146,10 @@ def main():
         OBS_DIM = OBS_DIM_DELTA
     os.makedirs(a.out, exist_ok=True)
     kw = {"generic": not a.no_generic, "human_flags": not a.no_human_flags, "noise": a.noise,
-          "steer_mode": a.steer_mode, "w_jerk": a.w_jerk, "shield": a.shield, "servo_delay": a.servo_delay}
+          "steer_mode": a.steer_mode, "w_jerk": a.w_jerk, "shield": a.shield, "servo_delay": a.servo_delay,
+          "w_straight": a.w_straight}
+    mix = {k: float(v) for k, v in (x.split("=") for x in a.scenarios.split(","))} if a.scenarios else None
+    wkw = dict(kw, scenario_mix=mix)               # workers train on the mix; the main eval uses normal arenas
     from rl.nav.car_env import ACTIONS as _A, DACTIONS as _DA
     from rl.nav.shield import allowed as _allowed
     acts_list = _DA if a.steer_mode == "delta" else _A
@@ -151,13 +157,14 @@ def main():
         (lambda X: np.ones((len(X), N_ACT), bool))
     json.dump(vars(a), open(os.path.join(a.out, "args.json"), "w"), indent=1)
     log = open(os.path.join(a.out, "log.csv"), "w")
-    log.write("env_steps,episodes,eps,train_success,train_coll,loss,eval_success,eval_coll,eval_time,elapsed_s\n")
+    log.write("env_steps,episodes,eps,train_success,train_coll,loss,eval_success,eval_coll,eval_time,elapsed_s,"
+              "straight_success,straight_coll,centre_success,centre_coll\n")
 
     ctx = mp.get_context("fork")
     pipes, procs = [], []
     for w in range(a.workers):
         p1, p2 = ctx.Pipe()
-        pr = ctx.Process(target=worker, args=(p2, a.seed * 1000 + w, kw), daemon=True)
+        pr = ctx.Process(target=worker, args=(p2, a.seed * 1000 + w, wkw), daemon=True)
         pr.start()
         pipes.append(p1)
         procs.append(pr)
@@ -251,22 +258,29 @@ def main():
             next_eval += a.eval_every
             q.eval()
             ev, _ = evaluate(q, a.eval_eps, kw)
+            evs, _ = evaluate(q, a.eval_eps // 2, dict(kw, scenario_mix={"straight": 1.0}))
+            evc, _ = evaluate(q, a.eval_eps // 2, dict(kw, scenario_mix={"centre": 1.0}))
             q.train()
             tr = np.array(recent) if recent else np.zeros((1, 2))
-            line = "%d,%d,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%s,%.0f" % (
+            line = "%d,%d,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%s,%.0f,%.3f,%.3f,%.3f,%.3f" % (
                 steps, episodes, eps, tr[:, 0].mean(), tr[:, 1].mean(), np.mean(losses[-2000:]) if losses else 0,
-                ev["success_rate"], ev["collision_rate"], ev["time_to_finish_median_s"], time.time() - t0)
+                ev["success_rate"], ev["collision_rate"], ev["time_to_finish_median_s"], time.time() - t0,
+                evs["success_rate"], evs["collision_rate"], evc["success_rate"], evc["collision_rate"])
             log.write(line + "\n")
             log.flush()
-            print("steps %8d eps %.2f | train succ %.2f coll %.2f | EVAL succ %.2f coll %.2f t %s | %.0fs"
+            print("steps %8d eps %.2f | train succ %.2f coll %.2f | EVAL succ %.2f coll %.2f t %s"
+                  " | straight succ %.2f coll %.2f t %s | centre succ %.2f coll %.2f | %.0fs"
                   % (steps, eps, tr[:, 0].mean(), tr[:, 1].mean(), ev["success_rate"], ev["collision_rate"],
-                     ev["time_to_finish_median_s"], time.time() - t0), flush=True)
-            score = ev["success_rate"] - ev["collision_rate"]
+                     ev["time_to_finish_median_s"], evs["success_rate"], evs["collision_rate"],
+                     evs["time_to_finish_median_s"], evc["success_rate"], evc["collision_rate"],
+                     time.time() - t0), flush=True)
+            score = (0.5 * (ev["success_rate"] - ev["collision_rate"]) + 0.25 * (evs["success_rate"] -
+                     evs["collision_rate"]) + 0.25 * (evc["success_rate"] - evc["collision_rate"]))
             torch.save(q.state_dict(), os.path.join(a.out, "last.pt"))
             if score > best:
                 best = score
                 torch.save(q.state_dict(), os.path.join(a.out, "best.pt"))
-                json.dump({"steps": steps, **ev}, open(os.path.join(a.out, "best_eval.json"), "w"), indent=1)
+                json.dump({"steps": steps, **ev, "straight": evs, "centre": evc}, open(os.path.join(a.out, "best_eval.json"), "w"), indent=1)
     for p in pipes:
         p.send(("close", 0))
     q.load_state_dict(torch.load(os.path.join(a.out, "best.pt")))

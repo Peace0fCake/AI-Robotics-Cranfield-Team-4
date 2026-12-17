@@ -1367,7 +1367,7 @@ def build_parser():
                    help="gate: BC's own angle is used when reachable floor lies within this many degrees of its heading")
     g.add_argument("--planner", choices=["dijkstra", "none"], default="dijkstra",
                    help="path planner: 'dijkstra' (default) plans with Dijkstra on the floor/obstacle NETWORK "
-                        "(--seg-model) or the v5 CNN (--v5-encoder), with the 29x20 cm safety box; 'none' keeps the "
+                        "(--seg-model) or the v5 CNN (--v5-encoder), with the 29x21 cm safety box; 'none' keeps the "
                         "older floor/CNN modes without a planner. (The A* planner was removed: it needs a goal "
                         "point, and the arena has none.)")
     g.add_argument("--seg-model", default=None,

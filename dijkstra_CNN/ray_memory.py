@@ -60,7 +60,7 @@ class RayMemory:
                 out[k] = min(CAP, float(r[m].min()))
         return out
 
-    def rear_clearance(self, pose, half_width=0.13, rear_overhang=0.11):
+    def rear_clearance(self, pose, half_width=0.105, rear_overhang=0.11):   # half of the 21 cm safety box
         """distance (m) from the back of the car to the nearest remembered point directly behind it (within
         half_width of the centre line); 9.0 if none. pose = (x, y, yaw) of the rear axle (odometry point)."""
         if not len(self.pts):

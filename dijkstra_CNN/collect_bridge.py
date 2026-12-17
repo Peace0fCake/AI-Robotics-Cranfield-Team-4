@@ -579,7 +579,7 @@ class LiveView:
         self.a = ab.default_args(**over)
         self.grower = FloorGrow() if self.floor_rows else None
         self.fp = None
-        if self.floor_rows:                       # robot safety box (29 x 20 cm) swept ahead
+        if self.floor_rows:                       # robot safety box (29 x 21 cm) swept ahead
             try:
                 from footprint import Footprint
                 self.fp = Footprint()
@@ -658,7 +658,7 @@ class LiveView:
                 fps = 0.9 * fps + 0.1 / max(1e-3, now - t_last)
                 t_last = now
                 if self.fp is not None:
-                    info["extra"] = ["Safety box 29x20 cm: " + (
+                    info["extra"] = ["Safety box 29x21 cm: " + (
                         "path clear to 100 cm" if gap is None or gap[0] is None else
                         "obstacle %.0f cm ahead of the box%s" % (gap[0], "  STOP" if gap[0] < 10 else ""))]
                 img = ab.draw(canvas, vis, snap["speed_pct"], snap["steer_cmd_deg"], info,
